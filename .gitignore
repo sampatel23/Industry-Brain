@@ -1,0 +1,34 @@
+# Environment / secrets
+.env
+.env.local
+*.env
+
+# Python
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+
+# Node / frontend
+node_modules/
+dist/
+build/
+.vite/
+
+# ML artifacts — do NOT commit these, they're large
+ml/dataset/
+ml/dataset_merged/
+*.pt
+*.pth
+runs/
+*.zip
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
+
+# Logs
+*.log

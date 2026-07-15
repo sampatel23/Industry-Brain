@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+python-dotenv
+pydantic
+supabase
+neo4j
+openai
+pymupdf
+easyocr
+python-multipart
+numpy

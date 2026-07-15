@@ -1,0 +1,44 @@
+# YOLO data config for Digitize-PID / Dataset-P&ID (Paliwal et al., arXiv 2109.03794)
+# Class names are best-effort mappings from Figure 3's generic "SymbolN" labels
+# to standard P&ID symbol conventions. See confidence notes in chat before
+# presenting any of the low/medium-confidence names as fact in your demo.
+
+path: .            # update to your dataset root
+train: images/train
+val: images/val
+
+names:
+  0: gate_valve                       # Symbol1  - High confidence
+  1: plug_valve                       # Symbol2  - Medium confidence
+  2: ball_valve                       # Symbol3  - Medium-High confidence
+  3: ball_valve_alt                   # Symbol4  - Medium confidence
+  4: butterfly_valve                  # Symbol5  - Medium confidence
+  5: needle_valve                     # Symbol6  - Low-Medium confidence
+  6: gate_valve_alt                   # Symbol7  - Medium confidence
+  7: check_valve                      # Symbol8  - High confidence
+  8: globe_valve                      # Symbol9  - Low-Medium confidence
+  9: relief_valve                     # Symbol10 - Medium confidence
+  10: gate_valve_shaded               # Symbol11 - Medium confidence
+  11: needle_valve_alt_a              # Symbol12 - Low-Medium confidence
+  12: needle_valve_alt_b              # Symbol13 - Low-Medium confidence
+  13: control_valve                   # Symbol14 - High confidence (dome actuator shape)
+  14: ball_valve_small                # Symbol15 - Medium confidence
+  15: orifice_plate                   # Symbol16 - Medium confidence
+  16: instrument_tap_a                # Symbol17 - Medium confidence
+  17: instrument_tap_b                # Symbol18 - Medium confidence
+  18: instrument_tap_c                # Symbol19 - Medium confidence
+  19: reducer                         # Symbol20 - Low-Medium confidence
+  20: flange_connection               # Symbol21 - Medium confidence
+  21: strainer                        # Symbol22 - Low-Medium confidence
+  22: insulated_pipe_section          # Symbol23 - High confidence (matches "INS(°C)" tags in sample P&ID)
+  23: check_valve_alt                 # Symbol24 - Medium confidence
+  24: motor_operated_valve            # Symbol25 - High confidence (matches ERV-tagged symbols in sample P&ID)
+  25: instrument_bubble_type_a        # Symbol26 - shape confident, functional label (GRI) unverified/synthetic
+  26: instrument_bubble_type_b        # Symbol27 - shape confident, functional label (RO) unverified/synthetic
+  27: instrument_bubble_type_c        # Symbol28 - shape confident, functional label (SDL) unverified/synthetic
+  28: instrument_bubble_type_d        # Symbol29 - shape confident, functional label (DDL) unverified/synthetic
+  29: local_panel_station             # Symbol30 - High confidence (STA)
+  30: special_instrument_diamond      # Symbol31 - shape confident, functional label (ZLO) unverified/synthetic
+  31: equipment_tag_box               # Symbol32 - High confidence (multi-line box, e.g. LG-10)
+
+nc: 32
