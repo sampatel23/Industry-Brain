@@ -1,0 +1,171 @@
+"""
+Graph retriever — executes Cypher traversals against Neo4j
+to fetch structured facts about assets.
+
+This is Steps 3-4 + 6 of the query orchestration flow (PROJECT.md §7).
+Coordinates are read directly from Postgres assets_registry — never LLM-generated.
+"""
+
+from __future__ import annotations
+
+import logging
+
+from app.db.supabase import get_supabase
+from app.graph import neo4j_client
+from app.models import (
+    AssetInfo,
+    FaultEvent,
+    GraphContext,
+    HighlightCoordinates,
+    ProcedureInfo,
+    RegulatoryRuleInfo,
+)
+
+logger = logging.getLogger(__name__)
+
+
+async def retrieve_graph_context(
+    workspace_id: str,
+    asset_tags: list[str],
+) -> GraphContext:
+    """
+    Traverse the knowledge graph for a list of asset tags.
+
+    For each asset, fetches:
+      - Fault events (HAD_FAULT)
+      - Procedures (DOCUMENTED_IN)
+      - Regulatory rules (GOVERNED_BY)
+      - Bounding box coordinates (from Postgres, NOT the graph)
+
+    Returns a consolidated GraphContext with all results merged
+    and document_id/page_number pointers for chunk fetching.
+    """
+    ctx = GraphContext()
+
+    for tag in asset_tags:
+        # ── Graph traversal ──
+        records = await neo4j_client.run_query(
+            """
+            MATCH (a:Asset {workspace_id: $workspace_id, tag: $tag})
+            OPTIONAL MATCH (a)-[:HAD_FAULT]->(f:FaultEvent)
+            OPTIONAL MATCH (a)-[:GOVERNED_BY]->(r:RegulatoryRule)
+            OPTIONAL MATCH (a)-[:DOCUMENTED_IN]->(p:Procedure)
+            RETURN a {.tag, .symbol_class, .workspace_id} AS asset,
+                   collect(DISTINCT f {.*}) AS faults,
+                   collect(DISTINCT r {.*}) AS rules,
+                   collect(DISTINCT p {.*}) AS procedures
+            """,
+            {"workspace_id": workspace_id, "tag": tag},
+        )
+
+        # ── Coordinates from Postgres (deterministic, NOT LLM) ──
+        highlight = await _fetch_asset_coordinates(workspace_id, tag)
+        if highlight:
+            ctx.highlights.append(highlight)
+
+        if not records:
+            logger.info("No graph node found for asset %s in workspace %s", tag, workspace_id)
+            continue
+
+        record = records[0]
+        asset_data = record.get("asset")
+        if asset_data:
+            ctx.assets.append(AssetInfo(
+                tag=asset_data.get("tag", tag),
+                symbol_class=asset_data.get("symbol_class"),
+                workspace_id=workspace_id,
+            ))
+
+        # ── Fault events ──
+        for f in record.get("faults", []):
+            if not f:
+                continue
+            ctx.faults.append(FaultEvent(
+                id=f.get("id", ""),
+                event_date=str(f.get("event_date", "")) if f.get("event_date") else None,
+                description=f.get("description"),
+                resolution=f.get("resolution"),
+                maintenance_log_id=f.get("maintenance_log_id"),
+                document_id=f.get("document_id"),
+            ))
+
+        # ── Procedures ──
+        for p in record.get("procedures", []):
+            if not p:
+                continue
+            ctx.procedures.append(ProcedureInfo(
+                id=p.get("id", ""),
+                summary=p.get("summary"),
+                document_id=p.get("document_id"),
+                page_number=p.get("page_number"),
+            ))
+            # Collect pointers for chunk fetching
+            if p.get("document_id"):
+                ctx.pointed_references.append({
+                    "document_id": p["document_id"],
+                    "page_number": p.get("page_number"),
+                    "type": "procedure",
+                })
+
+        # ── Regulatory rules ──
+        for r in record.get("rules", []):
+            if not r:
+                continue
+            ctx.rules.append(RegulatoryRuleInfo(
+                id=r.get("id", ""),
+                clause_ref=r.get("clause_ref"),
+                summary=r.get("summary"),
+                document_id=r.get("document_id"),
+                page_number=r.get("page_number"),
+            ))
+            if r.get("document_id"):
+                ctx.pointed_references.append({
+                    "document_id": r["document_id"],
+                    "page_number": r.get("page_number"),
+                    "type": "regulatory_rule",
+                })
+
+
+
+    logger.info(
+        "Graph context for %s: %d assets, %d faults, %d procedures, %d rules, %d highlights",
+        asset_tags, len(ctx.assets), len(ctx.faults),
+        len(ctx.procedures), len(ctx.rules), len(ctx.highlights),
+    )
+    return ctx
+
+
+async def _fetch_asset_coordinates(
+    workspace_id: str,
+    asset_tag: str,
+) -> HighlightCoordinates | None:
+    """
+    Fetch bounding box coordinates from assets_registry (Postgres).
+
+    These come directly from YOLO detection — deterministic, never LLM-generated.
+    """
+    sb = get_supabase()
+    result = (
+        sb.table("assets_registry")
+        .select("document_id, asset_tag, bbox_x, bbox_y, bbox_width, bbox_height, page_number, image_width, image_height")
+        .eq("workspace_id", workspace_id)
+        .eq("asset_tag", asset_tag)
+        .limit(1)
+        .execute()
+    )
+
+    if not result.data:
+        return None
+
+    row = result.data[0]
+    return HighlightCoordinates(
+        document_id=row["document_id"],
+        asset_tag=row["asset_tag"],
+        bbox_x=float(row.get("bbox_x") or 0),
+        bbox_y=float(row.get("bbox_y") or 0),
+        bbox_width=float(row.get("bbox_width") or 0),
+        bbox_height=float(row.get("bbox_height") or 0),
+        page_number=row.get("page_number"),
+        image_width=row.get("image_width"),
+        image_height=row.get("image_height"),
+    )
