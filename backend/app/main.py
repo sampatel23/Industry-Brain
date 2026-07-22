@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.graph.neo4j_client import init_driver, close_driver
-from app.routers import detect, ingest, query, workspace
+from app.routers import analytics, detect, graph, ingest, query, workspace
 
 # ── Logging ──────────────────────────────────────────────────────
 
@@ -55,6 +55,8 @@ app.include_router(workspace.router, prefix="/workspace", tags=["workspace"])
 app.include_router(ingest.router, prefix="/ingest", tags=["ingest"])
 app.include_router(query.router, prefix="/query", tags=["query"])
 app.include_router(detect.router, prefix="/detect", tags=["detect"])
+app.include_router(analytics.router, prefix="/analytics", tags=["analytics"])
+app.include_router(graph.router, prefix="/graph", tags=["graph"])
 
 
 # ── Health ───────────────────────────────────────────────────────
