@@ -1,0 +1,6 @@
+asset_tag,event_date,event_type,description,severity,resolution,cost
+PMP-101,2023-05-12,Vibration Alarm,Pump started shaking violently and exceeding vibration thresholds during start-up.,High,Replaced worn out bearings and realigned the shaft.,1200.00
+PMP-101,2023-08-20,Leakage,Small oil leak detected near the main seal.,Medium,Tightened the seal and replaced the O-ring.,150.50
+VLV-205,2023-09-05,Pressure Drop,Valve failed to close completely causing system pressure to drop by 15%.,High,Dismantled valve and cleaned out debris blockages.,0.00
+PMP-101,2023-11-10,Routine Maintenance,Scheduled 6-month checkup and lubrication.,Low,Applied fresh industrial lubricant to all moving parts.,50.00
+HX-301,2024-01-15,Overheating,Heat exchanger temperature crossed 95C safety limit.,Critical,Flushed the cooling lines to remove scale buildup.,500.00
