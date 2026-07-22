@@ -87,8 +87,8 @@ export default function DocumentsPage() {
         {/* Header */}
         <div className="flex items-center justify-between">
           <div>
-            <h1 className="text-xl font-semibold text-text-primary">Documents</h1>
-            <p className="text-sm text-text-secondary mt-1">Manage ingested knowledge base documents</p>
+            <h1 className="text-2xl font-semibold text-text-primary">Documents</h1>
+            <p className="text-base text-text-secondary mt-1">Manage ingested knowledge base documents</p>
           </div>
           <button
             onClick={handleSync}
@@ -114,15 +114,15 @@ export default function DocumentsPage() {
         )}
 
         {/* Upload Section */}
-        <div className="grid grid-cols-2 gap-6">
-          <div className="space-y-3">
-            <h2 className="text-sm font-medium text-text-primary">Upload PDF</h2>
-            <div className="flex gap-2 mb-2">
+        <div className="grid grid-cols-2 gap-6 items-stretch">
+          <div className="flex flex-col">
+            <h2 className="text-base font-semibold text-text-primary mb-2">Upload PDF</h2>
+            <div className="flex flex-wrap gap-2 mb-3">
               {DOC_TYPES.map((t) => (
                 <button
                   key={t}
                   onClick={() => setSelectedType(t)}
-                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors
+                  className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors
                     ${selectedType === t
                       ? 'bg-accent-blue/20 text-accent-blue border border-accent-blue/30'
                       : 'bg-bg-card text-text-secondary border border-border hover:border-border-light'
@@ -132,21 +132,25 @@ export default function DocumentsPage() {
                 </button>
               ))}
             </div>
-            <FileUpload
-              accept=".pdf"
-              label="Drop a PDF here to ingest"
-              onFile={handlePDFUpload}
-            />
+            <div className="mt-auto">
+              <FileUpload
+                accept=".pdf"
+                label="Drop a PDF here to ingest"
+                onFile={handlePDFUpload}
+              />
+            </div>
           </div>
 
-          <div className="space-y-3">
-            <h2 className="text-sm font-medium text-text-primary">Upload CSV</h2>
-            <p className="text-xs text-text-muted mb-2">Maintenance logs with asset_tag, event_date, description columns</p>
-            <FileUpload
-              accept=".csv"
-              label="Drop a CSV here to ingest"
-              onFile={handleCSVUpload}
-            />
+          <div className="flex flex-col">
+            <h2 className="text-base font-semibold text-text-primary mb-2">Upload CSV</h2>
+            <p className="text-sm text-text-muted mb-3">Maintenance logs with asset_tag, event_date, description columns</p>
+            <div className="mt-auto">
+              <FileUpload
+                accept=".csv"
+                label="Drop a CSV here to ingest"
+                onFile={handleCSVUpload}
+              />
+            </div>
           </div>
         </div>
 
@@ -158,7 +162,7 @@ export default function DocumentsPage() {
 
         {/* Documents Table */}
         <div className="rounded-xl border border-border overflow-hidden">
-          <table className="w-full text-sm">
+          <table className="w-full text-base">
             <thead>
               <tr className="bg-bg-tertiary border-b border-border">
                 <th className="text-left px-4 py-3 text-text-secondary font-medium">File Name</th>

@@ -71,6 +71,13 @@ async def detect_pid_symbols(
         try:
             with open(tmp_path, "rb") as f:
                 file_bytes = f.read()
+            # Ensure the 'documents' bucket exists (creates on first run)
+            try:
+                sb.storage.get_bucket("documents")
+            except Exception:
+                sb.storage.create_bucket("documents", options={"public": True})
+                logger.info("Created Supabase Storage bucket: documents")
+
             sb.storage.from_("documents").upload(
                 file_path_in_bucket, 
                 file_bytes, 
@@ -82,17 +89,23 @@ async def detect_pid_symbols(
         public_url = sb.storage.from_("documents").get_public_url(file_path_in_bucket)
 
         if not document_id:
-            # Insert a placeholder document to satisfy foreign key constraints
+            # Insert document record with completed status (detection is done by the time we return)
             sb.table("documents").insert({
                 "id": doc_id,
                 "workspace_id": workspace_id,
                 "file_name": file_name,
                 "document_type": "PID",
                 "storage_path": public_url,
+                "processing_status": "completed",
+                "cv_completed": True,
             }).execute()
         else:
-            # Update storage path just in case
-            sb.table("documents").update({"storage_path": public_url}).eq("id", doc_id).execute()
+            # Update storage path and mark as completed
+            sb.table("documents").update({
+                "storage_path": public_url,
+                "processing_status": "completed",
+                "cv_completed": True,
+            }).eq("id", doc_id).execute()
             
         rows = [
             {
