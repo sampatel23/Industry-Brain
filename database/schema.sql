@@ -152,6 +152,7 @@ create table chat_messages (
     role              message_role_enum not null,
     message           text not null,
     confidence_score  numeric,
+    metadata          jsonb default '{}'::jsonb,
     created_at        timestamptz default now(),
     updated_at        timestamptz default now()
 );

@@ -118,3 +118,87 @@ async def create_chat_session(workspace_id: str):
         "title": "New conversation",
     }).execute()
     return {"session_id": session_id}
+
+
+@router.get("/{workspace_id}/chat-sessions/{session_id}/messages")
+async def get_session_messages(workspace_id: str, session_id: str):
+    """Load all messages for a chat session.
+    
+    Verifies the session belongs to the workspace for security.
+    """
+    sb = get_supabase()
+
+    # Verify session belongs to this workspace (security check)
+    session_check = (
+        sb.table("chat_sessions")
+        .select("id")
+        .eq("id", session_id)
+        .eq("workspace_id", workspace_id)
+        .limit(1)
+        .execute()
+    )
+    if not session_check.data:
+        raise HTTPException(status_code=404, detail="Session not found in this workspace")
+
+    result = (
+        sb.table("chat_messages")
+        .select("id, role, message, confidence_score, metadata, created_at")
+        .eq("session_id", session_id)
+        .order("created_at", desc=False)
+        .execute()
+    )
+
+    messages = []
+    for row in (result.data or []):
+        msg = {
+            "id": row["id"],
+            "role": row["role"],
+            "content": row["message"],
+            "timestamp": row.get("created_at"),
+            "confidence": row.get("confidence_score"),
+        }
+        # Parse stored metadata for assistant messages
+        if row.get("metadata"):
+            import json
+            try:
+                meta = json.loads(row["metadata"])
+                msg.update({
+                    "citations": meta.get("citations", []),
+                    "highlights": meta.get("highlights", []),
+                    "flagged_claims": meta.get("flagged_claims", []),
+                    "asset_tags": meta.get("asset_tags", []),
+                    "intents": meta.get("intents", []),
+                })
+            except (json.JSONDecodeError, TypeError):
+                pass
+        messages.append(msg)
+
+    return {"messages": messages, "count": len(messages)}
+
+
+@router.patch("/{workspace_id}/chat-sessions/{session_id}")
+async def update_chat_session(workspace_id: str, session_id: str, body: dict):
+    """Update a chat session (e.g. title)."""
+    sb = get_supabase()
+
+    # Verify session belongs to this workspace
+    session_check = (
+        sb.table("chat_sessions")
+        .select("id")
+        .eq("id", session_id)
+        .eq("workspace_id", workspace_id)
+        .limit(1)
+        .execute()
+    )
+    if not session_check.data:
+        raise HTTPException(status_code=404, detail="Session not found in this workspace")
+
+    update_data = {}
+    if "title" in body:
+        update_data["title"] = body["title"]
+
+    if update_data:
+        sb.table("chat_sessions").update(update_data).eq("id", session_id).execute()
+
+    return {"status": "updated"}
+

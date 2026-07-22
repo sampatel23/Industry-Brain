@@ -222,6 +222,7 @@ class QueryResponse(BaseModel):
     confidence: float
     asset_tags: list[str]
     intents: list[str]
+    session_id: str | None = None
 
 
 class IngestPDFRequest(BaseModel):
