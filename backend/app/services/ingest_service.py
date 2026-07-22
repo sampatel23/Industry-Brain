@@ -238,27 +238,33 @@ async def sync_to_graph(workspace_id: str) -> dict[str, Any]:
     2. Fault events (from maintenance_logs)
     3. Procedures + Regulatory rules (LLM-extracted from document_chunks)
     """
-    counts = {"assets": 0, "faults": 0, "procedures": 0, "rules": 0}
+    counts = {"assets": 0, "faults": 0, "procedures": 0, "rules": 0, "errors": 0}
     sb = get_supabase()
 
     # Phase 1: Assets → :Asset nodes
     assets = sb.table("assets_registry").select("*").eq("workspace_id", workspace_id).execute()
     for row in assets.data:
-        await neo4j_client.run_query(
-            """
-            MERGE (a:Asset {workspace_id: $workspace_id, tag: $tag})
-            SET a.symbol_class = $symbol_class,
-                a.created_at = coalesce(a.created_at, datetime())
-            """,
-            {
-                "workspace_id": workspace_id,
-                "tag": row["asset_tag"],
-                "symbol_class": row.get("symbol_class"),
-            },
-        )
-        counts["assets"] += 1
+        try:
+            await neo4j_client.run_query(
+                """
+                MERGE (a:Asset {workspace_id: $workspace_id, tag: $tag})
+                SET a.symbol_class = $symbol_class,
+                    a.created_at = coalesce(a.created_at, datetime())
+                """,
+                {
+                    "workspace_id": workspace_id,
+                    "tag": row["asset_tag"],
+                    "symbol_class": row.get("symbol_class"),
+                },
+            )
+            counts["assets"] += 1
+        except Exception as e:
+            logger.warning("Failed to sync asset %s: %s", row["asset_tag"], e)
+            counts["errors"] += 1
 
     # Phase 2: Maintenance logs → :FaultEvent nodes + HAD_FAULT
+    # BUG FIX: Use MERGE for Asset node (not MATCH) so faults aren't orphaned
+    # when the asset tag from CSV doesn't yet have a corresponding assets_registry entry
     logs = (
         sb.table("maintenance_logs")
         .select("*")
@@ -267,54 +273,72 @@ async def sync_to_graph(workspace_id: str) -> dict[str, Any]:
         .execute()
     )
     for row in logs.data:
-        await neo4j_client.run_query(
-            """
-            MATCH (a:Asset {workspace_id: $workspace_id, tag: $asset_tag})
-            MERGE (f:FaultEvent {id: $fault_id})
-            SET f.workspace_id = $workspace_id,
-                f.event_date = $event_date,
-                f.description = $description,
-                f.resolution = $resolution,
-                f.maintenance_log_id = $fault_id,
-                f.document_id = $document_id
-            MERGE (a)-[:HAD_FAULT]->(f)
-            """,
-            {
-                "workspace_id": workspace_id,
-                "asset_tag": row["asset_tag"],
-                "fault_id": row["id"],
-                "event_date": row.get("event_date"),
-                "description": row.get("description"),
-                "resolution": row.get("resolution"),
-                "document_id": row.get("document_id"),
-            },
-        )
-        # Mark synced
-        sb.table("maintenance_logs").update({"synced_to_graph": True}).eq("id", row["id"]).execute()
-        counts["faults"] += 1
+        try:
+            await neo4j_client.run_query(
+                """
+                MERGE (a:Asset {workspace_id: $workspace_id, tag: $asset_tag})
+                MERGE (f:FaultEvent {id: $fault_id})
+                SET f.workspace_id = $workspace_id,
+                    f.event_date = $event_date,
+                    f.description = $description,
+                    f.resolution = $resolution,
+                    f.maintenance_log_id = $fault_id,
+                    f.document_id = $document_id
+                MERGE (a)-[:HAD_FAULT]->(f)
+                """,
+                {
+                    "workspace_id": workspace_id,
+                    "asset_tag": row["asset_tag"],
+                    "fault_id": row["id"],
+                    "event_date": row.get("event_date"),
+                    "description": row.get("description"),
+                    "resolution": row.get("resolution"),
+                    "document_id": row.get("document_id"),
+                },
+            )
+            # Mark synced only AFTER successful write
+            sb.table("maintenance_logs").update({"synced_to_graph": True}).eq("id", row["id"]).execute()
+            counts["faults"] += 1
+        except Exception as e:
+            logger.warning("Failed to sync fault for asset %s: %s", row["asset_tag"], e)
+            counts["errors"] += 1
+            # Don't mark as synced — will retry next time
 
     # Phase 3: LLM-assisted extraction → :Procedure / :RegulatoryRule
-    chunks = (
-        sb.table("document_chunks")
-        .select("id, document_id, chunk_text, page_number, document_type, source_file")
+    # BUG FIX: Only process chunks from documents not yet graph-synced
+    # to avoid duplicate nodes and wasted LLM calls
+    unsynced_docs = (
+        sb.table("documents")
+        .select("id")
         .eq("workspace_id", workspace_id)
+        .eq("graph_completed", False)
         .in_("document_type", ["OEM", "SOP", "FACTORIES_ACT"])
         .execute()
     )
+    unsynced_doc_ids = [d["id"] for d in (unsynced_docs.data or [])]
 
-    # Process chunks in batches to reduce LLM calls
-    for chunk_row in chunks.data:
-        try:
-            extraction = await _extract_graph_entities(chunk_row, workspace_id)
-            if extraction:
-                c = await _write_extraction_to_graph(extraction, chunk_row, workspace_id)
-                counts["procedures"] += c.get("procedures", 0)
-                counts["rules"] += c.get("rules", 0)
-        except Exception as e:
-            logger.warning("Graph extraction failed for chunk %s: %s", chunk_row["id"], e)
-            continue
+    if unsynced_doc_ids:
+        chunks = (
+            sb.table("document_chunks")
+            .select("id, document_id, chunk_text, page_number, document_type, source_file")
+            .eq("workspace_id", workspace_id)
+            .in_("document_id", unsynced_doc_ids)
+            .execute()
+        )
 
-    # Mark documents as graph-synced
+        for chunk_row in (chunks.data or []):
+            try:
+                extraction = await _extract_graph_entities(chunk_row, workspace_id)
+                if extraction:
+                    c = await _write_extraction_to_graph(extraction, chunk_row, workspace_id)
+                    counts["procedures"] += c.get("procedures", 0)
+                    counts["rules"] += c.get("rules", 0)
+            except Exception as e:
+                logger.warning("Graph extraction failed for chunk %s: %s", chunk_row["id"], e)
+                counts["errors"] += 1
+                continue
+
+    # Mark all documents as graph-synced
     docs = sb.table("documents").select("id").eq("workspace_id", workspace_id).execute()
     for d in docs.data:
         sb.table("documents").update({"graph_completed": True}).eq("id", d["id"]).execute()
