@@ -82,7 +82,7 @@ create table document_chunks (
     workspace_id   uuid references workspaces(id) on delete cascade not null,
     document_id    uuid references documents(id) on delete cascade not null,
     chunk_text     text not null,
-    embedding      vector(1536),
+    embedding      vector(3072),
     page_number    int,
     document_type  document_type_enum,          -- denormalized from parent document, for fast filtered retrieval
     source_file    text,
@@ -387,7 +387,7 @@ create policy "insert workspace query_logs" on query_logs
 -- last since it only depends on document_chunks, already created)
 -- ------------------------------------------------------------
 create or replace function match_document_chunks (
-    query_embedding vector(1536),
+    query_embedding vector(3072),
     match_workspace_id uuid,
     match_count int default 5,
     similarity_floor float default 0.72,
