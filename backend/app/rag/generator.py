@@ -17,10 +17,28 @@ from app.services import llm
 logger = logging.getLogger(__name__)
 
 # Matches: [Source: filename.pdf, Page 42]
+# Also matches: [Source: OEM Manual — filename.pdf, Page 42]
 _CITATION_RE = re.compile(
     r"\[Source:\s*([^,\]]+?),\s*Page\s*(\d+)\]",
     re.IGNORECASE,
 )
+
+def _normalize_source_file(raw_source: str) -> str:
+    """
+    Normalize a source file name from a citation.
+    
+    The context builder formats sources as 'OEM Manual — OEM21.pdf'
+    but the chunk's source_file is just 'OEM21.pdf'. Strip the
+    doc type label prefix if present.
+    """
+    # Handle 'DocType — filename.pdf' format
+    if '—' in raw_source:
+        raw_source = raw_source.split('—', 1)[1].strip()
+    elif '–' in raw_source:  # en-dash variant
+        raw_source = raw_source.split('–', 1)[1].strip()
+    elif ' - ' in raw_source:  # regular dash with spaces
+        raw_source = raw_source.split(' - ', 1)[1].strip()
+    return raw_source
 
 
 async def generate_answer(query: str, context: str) -> GeneratedAnswer:
@@ -69,7 +87,8 @@ def _extract_citations(answer_text: str) -> list[Citation]:
     seen: set[tuple[str, int]] = set()
 
     for match in _CITATION_RE.finditer(answer_text):
-        source_file = match.group(1).strip()
+        raw_source = match.group(1).strip()
+        source_file = _normalize_source_file(raw_source)
         page_number = int(match.group(2))
 
         # Avoid duplicate citations

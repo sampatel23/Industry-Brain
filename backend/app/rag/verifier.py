@@ -58,14 +58,30 @@ async def verify_citations(
         source_only_lookup.setdefault(src, []).append(chunk)
 
     for citation in answer.citations:
-        source_key = (citation.source_file.lower(), citation.page_number)
+        # Normalize: strip doc-type label prefix if present (e.g. "OEM Manual — OEM21.pdf" → "OEM21.pdf")
+        cite_source = citation.source_file
+        for sep in ("—", "–", " - "):
+            if sep in cite_source:
+                cite_source = cite_source.split(sep, 1)[1].strip()
+                break
+
+        source_key = (cite_source.lower(), citation.page_number)
         matched_chunk = chunk_lookup.get(source_key)
 
-        # Fallback: try matching by source file only
+        # Fallback 1: try matching by source file only (ignore page)
         if matched_chunk is None:
-            candidates = source_only_lookup.get(citation.source_file.lower(), [])
+            candidates = source_only_lookup.get(cite_source.lower(), [])
             if candidates:
-                matched_chunk = candidates[0]  # Take best available
+                matched_chunk = candidates[0]
+
+        # Fallback 2: fuzzy match — check if citation filename is contained in any chunk's source_file
+        if matched_chunk is None:
+            cite_lower = cite_source.lower()
+            for chunk in retrieved_chunks:
+                chunk_src = (chunk.source_file or "").lower()
+                if cite_lower in chunk_src or chunk_src in cite_lower:
+                    matched_chunk = chunk
+                    break
 
         if matched_chunk is None:
             # Source not found in retrieved context at all
@@ -98,8 +114,8 @@ async def verify_citations(
             document_id=matched_chunk.document_id,
         ))
 
-    # Clean the answer text by marking flagged citations
-    clean_answer = _clean_answer_text(answer.answer_text, flagged)
+    # We no longer inject [unverified source] into the text.
+    # The frontend handles displaying flagged claims at the bottom.
 
     # Compute confidence score
     total = len(answer.citations) if answer.citations else 1
@@ -111,7 +127,7 @@ async def verify_citations(
     )
 
     return VerifiedAnswer(
-        answer_text=clean_answer,
+        answer_text=answer.answer_text,
         verified_citations=verified,
         flagged_claims=flagged,
         confidence_score=round(confidence, 2),
@@ -137,19 +153,4 @@ async def _compute_similarity(text_a: str, text_b: str) -> float:
     return dot / (norm_a * norm_b)
 
 
-def _clean_answer_text(answer_text: str, flagged: list[FlaggedClaim]) -> str:
-    """
-    Remove or mark flagged citations in the answer text.
 
-    Flagged citations are replaced with [unverified] to maintain
-    transparency without presenting false authority.
-    """
-    clean = answer_text
-    for claim in flagged:
-        # Find and mark the citation as unverified
-        pattern = re.compile(
-            r"\[Source:\s*" + re.escape(claim.cited_source) + r",\s*Page\s*" + str(claim.cited_page or "") + r"\]",
-            re.IGNORECASE,
-        )
-        clean = pattern.sub("[unverified source]", clean)
-    return clean
