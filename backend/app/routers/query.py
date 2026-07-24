@@ -99,6 +99,7 @@ async def _save_to_chat_history(
             "confidence": response.confidence,
             "asset_tags": response.asset_tags,
             "intents": response.intents,
+            "pid_image_url": response.pid_image_url,
         }
         sb.table("chat_messages").insert({
             "id": assistant_msg_id,

@@ -35,7 +35,8 @@ def build_context(
             date_str = f" ({fault.event_date})" if fault.event_date else ""
             desc = fault.description or "No description"
             resolution = f" → Resolution: {fault.resolution}" if fault.resolution else ""
-            lines.append(f"- {desc}{date_str}{resolution}")
+            source = f" [Source: {fault.source_file}, Page 1]" if fault.source_file else ""
+            lines.append(f"- {desc}{date_str}{resolution}{source}")
         sections.append("\n".join(lines))
 
     # ── Section 2: Maintenance Procedures ──

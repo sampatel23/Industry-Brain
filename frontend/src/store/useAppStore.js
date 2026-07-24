@@ -5,7 +5,7 @@
  */
 
 import { create } from 'zustand';
-import { listChatSessions, fetchSessionMessages } from '../api/client';
+import { listChatSessions, fetchSessionMessages, deleteChatSession as deleteChatSessionApi } from '../api/client';
 
 const useAppStore = create((set, get) => ({
   // ── Workspace ──────────────────────────────────────────────
@@ -65,7 +65,7 @@ const useAppStore = create((set, get) => ({
 
   loadChatSession: async (sessionId) => {
     const { workspaceId } = get();
-    if (!workspaceId || !sessionId) return;
+    if (!workspaceId || !sessionId) return [];
     set({ activeChatSessionId: sessionId, messages: [], activeHighlights: [] });
     try {
       const data = await fetchSessionMessages(workspaceId, sessionId);
@@ -80,10 +80,13 @@ const useAppStore = create((set, get) => ({
         flagged_claims: msg.flagged_claims,
         asset_tags: msg.asset_tags,
         intents: msg.intents,
+        pid_image_url: msg.pid_image_url,
       }));
       set({ messages });
+      return messages;
     } catch (e) {
       console.error("Failed to load chat session:", e);
+      return [];
     }
   },
 
@@ -96,6 +99,25 @@ const useAppStore = create((set, get) => ({
   },
 
   setActiveChatSessionId: (id) => set({ activeChatSessionId: id }),
+
+  deleteChatSession: async (sessionId) => {
+    const { workspaceId, activeChatSessionId } = get();
+    if (!workspaceId || !sessionId) return;
+    try {
+      await deleteChatSessionApi(workspaceId, sessionId);
+      set((state) => ({
+        chatSessions: state.chatSessions.filter((s) => s.id !== sessionId),
+        // If we deleted the active session, clear the chat view
+        ...(activeChatSessionId === sessionId && {
+          activeChatSessionId: null,
+          messages: [],
+          activeHighlights: [],
+        })
+      }));
+    } catch (e) {
+      console.error("Failed to delete chat session:", e);
+    }
+  },
 
   // ── Chat ───────────────────────────────────────────────────
   messages: [],

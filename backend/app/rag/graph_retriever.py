@@ -87,6 +87,7 @@ async def retrieve_graph_context(
                 resolution=f.get("resolution"),
                 maintenance_log_id=f.get("maintenance_log_id"),
                 document_id=f.get("document_id"),
+                source_file=f.get("source_file"),
             ))
 
         # ── Procedures ──

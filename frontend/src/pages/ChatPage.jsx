@@ -36,6 +36,7 @@ export default function ChatPage() {
   const fetchChatSessions = useAppStore((s) => s.fetchChatSessions);
   const loadChatSession = useAppStore((s) => s.loadChatSession);
   const startNewChat = useAppStore((s) => s.startNewChat);
+  const deleteChatSession = useAppStore((s) => s.deleteChatSession);
 
   const scrollRef = useRef(null);
   const [diagramSrc, setDiagramSrc] = useState('');
@@ -81,6 +82,10 @@ export default function ChatPage() {
         if (res.highlights[0].image_url) {
           setDiagramSrc(res.highlights[0].image_url);
         }
+      } else if (res.pid_image_url) {
+        // Fallback: show the workspace's P&ID even without specific highlights
+        setHighlights([]);
+        setDiagramSrc(res.pid_image_url);
       }
 
       addMessage('assistant', res.answer, {
@@ -103,10 +108,29 @@ export default function ChatPage() {
     setDiagramSrc('');
   };
 
-  const handleSelectSession = (sessionId) => {
+  const handleSelectSession = async (sessionId) => {
     if (sessionId === activeChatSessionId) return;
-    loadChatSession(sessionId);
-    setDiagramSrc('');
+    const loadedMessages = await loadChatSession(sessionId);
+    
+    // Find the latest image in the session history to display
+    let latestImage = '';
+    let latestHighlights = [];
+    
+    for (let i = loadedMessages.length - 1; i >= 0; i--) {
+      const msg = loadedMessages[i];
+      if (msg.highlights?.length && msg.highlights[0].image_url) {
+        latestImage = msg.highlights[0].image_url;
+        latestHighlights = msg.highlights;
+        break;
+      } else if (msg.pid_image_url) {
+        latestImage = msg.pid_image_url;
+        latestHighlights = [];
+        break;
+      }
+    }
+    
+    setDiagramSrc(latestImage);
+    setHighlights(latestHighlights);
   };
 
   // Filter sessions by search
@@ -191,33 +215,45 @@ export default function ChatPage() {
                   </p>
                 </div>
                 {sessions.map((session) => (
-                  <button
-                    key={session.id}
-                    onClick={() => handleSelectSession(session.id)}
-                    className={`flex items-center gap-2.5 w-full px-3 py-2.5 text-left transition-all duration-200 group ${
-                      activeChatSessionId === session.id
-                        ? 'bg-accent-blue/10 border-l-2 border-l-accent-blue'
-                        : 'hover:bg-bg-hover border-l-2 border-l-transparent'
-                    }`}
-                  >
-                    <MessageSquare className={`w-3.5 h-3.5 shrink-0 ${
-                      activeChatSessionId === session.id
-                        ? 'text-accent-blue'
-                        : 'text-text-muted group-hover:text-text-secondary'
-                    }`} />
-                    <div className="flex-1 min-w-0">
-                      <p className={`text-xs truncate ${
+                  <div key={session.id} className="relative group/session">
+                    <button
+                      onClick={() => handleSelectSession(session.id)}
+                      className={`flex items-center gap-2.5 w-full px-3 py-2.5 text-left transition-all duration-200 ${
                         activeChatSessionId === session.id
-                          ? 'text-accent-blue font-medium'
-                          : 'text-text-secondary group-hover:text-text-primary'
-                      }`}>
-                        {session.title || 'Untitled conversation'}
-                      </p>
-                      <p className="text-[10px] text-text-muted mt-0.5">
-                        {formatRelativeTime(session.created_at)}
-                      </p>
-                    </div>
-                  </button>
+                          ? 'bg-accent-blue/10 border-l-2 border-l-accent-blue'
+                          : 'hover:bg-bg-hover border-l-2 border-l-transparent'
+                      }`}
+                    >
+                      <MessageSquare className={`w-3.5 h-3.5 shrink-0 ${
+                        activeChatSessionId === session.id
+                          ? 'text-accent-blue'
+                          : 'text-text-muted group-hover/session:text-text-secondary'
+                      }`} />
+                      <div className="flex-1 min-w-0 pr-6">
+                        <p className={`text-xs truncate ${
+                          activeChatSessionId === session.id
+                            ? 'text-accent-blue font-medium'
+                            : 'text-text-secondary group-hover/session:text-text-primary'
+                        }`}>
+                          {session.title || 'Untitled conversation'}
+                        </p>
+                        <p className="text-[10px] text-text-muted mt-0.5">
+                          {formatRelativeTime(session.created_at)}
+                        </p>
+                      </div>
+                    </button>
+                    {/* Delete button (shows on hover) */}
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        deleteChatSession(session.id);
+                      }}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded-md flex items-center justify-center opacity-0 group-hover/session:opacity-100 text-text-muted hover:text-red-400 hover:bg-red-400/10 transition-all"
+                      title="Delete chat"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 ))}
               </div>
             ))

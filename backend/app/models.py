@@ -65,6 +65,7 @@ class FaultEvent:
     resolution: str | None
     maintenance_log_id: str | None
     document_id: str | None
+    source_file: str | None = None
 
 
 @dataclass
@@ -223,6 +224,7 @@ class QueryResponse(BaseModel):
     asset_tags: list[str]
     intents: list[str]
     session_id: str | None = None
+    pid_image_url: str | None = None  # Fallback P&ID image when no highlights
 
 
 class IngestPDFRequest(BaseModel):

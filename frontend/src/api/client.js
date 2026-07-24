@@ -65,6 +65,12 @@ export async function updateSessionTitle(workspaceId, sessionId, title) {
   });
 }
 
+export async function deleteChatSession(workspaceId, sessionId) {
+  return request(`/workspace/${workspaceId}/chat-sessions/${sessionId}`, {
+    method: 'DELETE',
+  });
+}
+
 // ── Ingest ───────────────────────────────────────────────────
 export async function ingestPDF(workspaceId, documentType, file) {
   const form = new FormData();

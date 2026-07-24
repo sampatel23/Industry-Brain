@@ -168,6 +168,7 @@ async def get_session_messages(workspace_id: str, session_id: str):
                     "flagged_claims": meta.get("flagged_claims", []),
                     "asset_tags": meta.get("asset_tags", []),
                     "intents": meta.get("intents", []),
+                    "pid_image_url": meta.get("pid_image_url"),
                 })
             except (json.JSONDecodeError, TypeError):
                 pass
@@ -201,4 +202,28 @@ async def update_chat_session(workspace_id: str, session_id: str, body: dict):
         sb.table("chat_sessions").update(update_data).eq("id", session_id).execute()
 
     return {"status": "updated"}
+
+
+@router.delete("/{workspace_id}/chat-sessions/{session_id}")
+async def delete_chat_session(workspace_id: str, session_id: str):
+    """Delete a chat session."""
+    sb = get_supabase()
+
+    # Verify session belongs to this workspace
+    session_check = (
+        sb.table("chat_sessions")
+        .select("id")
+        .eq("id", session_id)
+        .eq("workspace_id", workspace_id)
+        .limit(1)
+        .execute()
+    )
+    if not session_check.data:
+        raise HTTPException(status_code=404, detail="Session not found in this workspace")
+
+    # Supabase foreign keys with ON DELETE CASCADE usually handle child records, 
+    # but we can explicitly delete the session.
+    sb.table("chat_sessions").delete().eq("id", session_id).execute()
+
+    return {"status": "deleted"}
 

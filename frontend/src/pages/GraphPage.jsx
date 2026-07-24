@@ -28,11 +28,11 @@ const CLASS_META = {
 };
 
 const EDGE_STYLES = {
-  SAME_PID:    { color: 'rgba(148,163,184,0.55)', width: 1.5, dash: [] },
-  LOCATED_ON:  { color: 'rgba(34,211,238,0.85)',  width: 2.5, dash: [] },
-  MAINTAINS:   { color: 'rgba(251,191,36,0.85)',  width: 2.5, dash: [4, 4] },
-  GOVERNED_BY: { color: 'rgba(167,139,250,0.85)', width: 2.5, dash: [6, 3] },
-  RELATED_TO:  { color: 'rgba(148,163,184,0.50)', width: 1.5, dash: [2, 2] },
+  SAME_PID:    { color: 'rgba(148,163,184,0.35)', width: 1.0, dash: [] },
+  LOCATED_ON:  { color: 'rgba(34,211,238,0.75)',  width: 2.0, dash: [] },
+  MAINTAINS:   { color: 'rgba(251,191,36,0.75)',  width: 2.0, dash: [4, 4] },
+  GOVERNED_BY: { color: 'rgba(167,139,250,0.75)', width: 2.0, dash: [6, 3] },
+  RELATED_TO:  { color: 'rgba(148,163,184,0.45)', width: 1.5, dash: [2, 2] },
 };
 
 export default function GraphPage() {

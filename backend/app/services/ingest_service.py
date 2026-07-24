@@ -272,37 +272,48 @@ async def sync_to_graph(workspace_id: str) -> dict[str, Any]:
         .eq("synced_to_graph", False)
         .execute()
     )
-    for row in logs.data:
-        try:
-            await neo4j_client.run_query(
-                """
-                MERGE (a:Asset {workspace_id: $workspace_id, tag: $asset_tag})
-                MERGE (f:FaultEvent {id: $fault_id})
-                SET f.workspace_id = $workspace_id,
-                    f.event_date = $event_date,
-                    f.description = $description,
-                    f.resolution = $resolution,
-                    f.maintenance_log_id = $fault_id,
-                    f.document_id = $document_id
-                MERGE (a)-[:HAD_FAULT]->(f)
-                """,
-                {
-                    "workspace_id": workspace_id,
-                    "asset_tag": row["asset_tag"],
-                    "fault_id": row["id"],
-                    "event_date": row.get("event_date"),
-                    "description": row.get("description"),
-                    "resolution": row.get("resolution"),
-                    "document_id": row.get("document_id"),
-                },
-            )
-            # Mark synced only AFTER successful write
-            sb.table("maintenance_logs").update({"synced_to_graph": True}).eq("id", row["id"]).execute()
-            counts["faults"] += 1
-        except Exception as e:
-            logger.warning("Failed to sync fault for asset %s: %s", row["asset_tag"], e)
-            counts["errors"] += 1
-            # Don't mark as synced — will retry next time
+
+    # Fetch document names mapping to populate source_file
+    if logs.data:
+        doc_ids = list({r["document_id"] for r in logs.data if r.get("document_id")})
+        doc_map = {}
+        if doc_ids:
+            docs = sb.table("documents").select("id, file_name").in_("id", doc_ids).execute()
+            for d in docs.data:
+                doc_map[d["id"]] = d["file_name"]
+
+        for row in logs.data:
+            try:
+                await neo4j_client.run_query(
+                    """
+                    MERGE (a:Asset {workspace_id: $workspace_id, tag: $asset_tag})
+                    MERGE (f:FaultEvent {id: $fault_id})
+                    SET f.workspace_id = $workspace_id,
+                        f.event_date = $event_date,
+                        f.description = $description,
+                        f.resolution = $resolution,
+                        f.maintenance_log_id = $fault_id,
+                        f.document_id = $document_id,
+                        f.source_file = $source_file
+                    MERGE (a)-[:HAD_FAULT]->(f)
+                    """,
+                    {
+                        "workspace_id": workspace_id,
+                        "asset_tag": row["asset_tag"],
+                        "fault_id": row["id"],
+                        "event_date": row.get("event_date"),
+                        "description": row.get("description"),
+                        "resolution": row.get("resolution"),
+                        "document_id": row.get("document_id"),
+                        "source_file": doc_map.get(row.get("document_id")),
+                    },
+                )
+                # Mark synced only AFTER successful write
+                sb.table("maintenance_logs").update({"synced_to_graph": True}).eq("id", row["id"]).execute()
+                counts["faults"] += 1
+            except Exception as e:
+                logger.warning("Failed to sync fault log %s: %s", row["id"], e)
+                counts["errors"] += 1
 
     # Phase 3: LLM-assisted extraction → :Procedure / :RegulatoryRule
     # BUG FIX: Only process chunks from documents not yet graph-synced

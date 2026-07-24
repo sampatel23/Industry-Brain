@@ -81,6 +81,21 @@ async def process_query(
 
     # ── Step 4: Build context ──
     all_chunks = _deduplicate_chunks(vector_chunks, graph_pointed_chunks)
+    
+    # Inject fault events as dummy chunks for the verifier
+    for fault in graph_ctx.faults:
+        date_str = f" ({fault.event_date})" if fault.event_date else ""
+        desc = fault.description or "No description"
+        resolution = f" → Resolution: {fault.resolution}" if fault.resolution else ""
+        chunk_text = f"- {desc}{date_str}{resolution}"
+        all_chunks.append(VectorChunk(
+            id=fault.id,
+            document_id=fault.document_id or "",
+            chunk_text=chunk_text,
+            page_number=1,
+            source_file=fault.source_file or "unknown_csv",
+        ))
+
     context = context_builder.build_context(graph_ctx, vector_chunks, graph_pointed_chunks)
 
     # ── Step 4.5: Short-circuit for NAVIGATION with known coordinates ──
@@ -178,6 +193,25 @@ async def process_query(
         for h in graph_ctx.highlights
     ]
 
+    # ── Fallback: if no highlights but workspace has a P&ID, attach its image_url ──
+    # This ensures the diagram viewer always shows the P&ID when one exists,
+    # even if the queried asset wasn't found in assets_registry.
+    pid_image_url = None
+    if not highlights:
+        sb = get_supabase()
+        pid_doc = (
+            sb.table("documents")
+            .select("id, storage_path")
+            .eq("workspace_id", workspace_id)
+            .eq("document_type", "PID")
+            .eq("processing_status", "completed")
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        if pid_doc.data and pid_doc.data[0].get("storage_path"):
+            pid_image_url = pid_doc.data[0]["storage_path"]
+
     citations = [
         CitationResponse(
             source_file=c.source_file,
@@ -205,6 +239,7 @@ async def process_query(
         confidence=verified.confidence_score,
         asset_tags=entities.asset_tags,
         intents=[i.value for i in entities.intents],
+        pid_image_url=pid_image_url,
     )
 
     # ── Step 8: Log query ──
