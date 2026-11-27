@@ -16,7 +16,7 @@ A multi-tenant AI platform that transforms the way industrial plants access thei
 - [Tech Stack](#-tech-stack)
 - [Database Schema](#-database-schema)
 - [API Reference](#-api-reference)
-- [YOLO Symbol Detection](#-yolo-symbol-detection)
+- [P&ID CV & OCR Pipeline](#-pid-cv--ocr-pipeline)
 - [Project Structure](#-project-structure)
 - [Setup & Installation](#-setup--installation)
 - [Environment Variables](#-environment-variables)
@@ -62,14 +62,16 @@ The AI responds with:
 - **Inline citations** — `[Source: valve_manual.pdf, Page 12]`
 - **Flagged claims** — sentences where the source doesn't support the statement are highlighted
 - **Confidence score** — overall answer reliability indicator
-- **Visual diagram highlight** — the queried asset is boxed on the actual P&ID image
+- **Strict uploaded-file grounding** — generates answers from whichever documents are uploaded (e.g., SOP/OEM/Factories Act even without maintenance logs) and responds with `"This detail is not available in the uploaded files."` when no supporting evidence exists
+- **Auto-focused visual diagram highlight** — the queried asset is boxed on the P&ID and the right-hand `DiagramViewer` automatically pans and zooms straight to it (with page switching for multi-page P&ID PDFs)
 
-### 🔍 P&ID Symbol Detection
-Upload a P&ID schematic and automatically:
-- Detect all symbols using a custom-trained YOLOv8 model (16-class merged taxonomy)
-- Extract and associate asset tags via EasyOCR
-- Store bounding box coordinates for every detected asset
-- Build a spatial index linking equipment tags to diagram positions
+### 🔍 P&ID Symbol Detection & Tag Association
+Upload a P&ID image (Detect page) or P&ID PDF (Documents page, 1 P&ID per workspace) and automatically:
+- Detect symbols using **Faster R-CNN ResNet50-FPN-V2** (default) or **YOLOv8**, configurable via `PID_DETECTOR`, mapped into a unified **16-class merged taxonomy**
+- Detect candidate text regions across the full drawing via **EasyOCR** (`detect` only) and recognize tag text via **PaddleOCR** (`PP-OCRv4`, recognition-only)
+- Link symbols and tags via **spatial candidate-ranking association** (`matched`, `ambiguous`, `unmatched`) without fabricating `UNKNOWN-*` identifiers
+- Store raw/ambiguous/unmatched detections in `pid_detections` and verified tagged assets in `assets_registry`
+- Persist results per workspace so switching between Chat and Detect keeps your detection overlays and table intact
 
 ### 📊 Analytics Dashboard
 Track workspace intelligence metrics:
@@ -128,8 +130,9 @@ graph TB
     end
 
     subgraph ML["ML Pipeline"]
-        YOLO[YOLOv8\nSymbol Detection]
-        OCR[EasyOCR\nTag Extraction]
+        CV[Faster R-CNN / YOLOv8\nSymbol Detection]
+        OCR[EasyOCR Detect +\nPaddleOCR Rec]
+        ASSOC[Spatial Symbol-Tag\nAssociation]
         EMB[Gemini\nEmbeddings]
     end
 
@@ -140,8 +143,9 @@ graph TB
     IR --> ML
     ML --> SB
     ML --> N4J
-    DR --> YOLO
-    DR --> OCR
+    DR --> CV
+    CV --> OCR
+    OCR --> ASSOC
     AN --> SB
     GR --> N4J
     GR --> SB
@@ -202,7 +206,7 @@ flowchart LR
 2. **Post-generation verification** — verifier re-checks each citation against the actual source text
 3. **Flagged claims display** — unverified citations shown to user as warnings, not hidden
 4. **Navigation short-circuit** — bounding box coordinates are deterministic; LLM never guesses a location
-5. **External knowledge disclosure** — if context is insufficient, AI explicitly says so with a ⚠️ warning
+5. **Strict uploaded-file grounding** — no external training-knowledge fallback; when uploaded files lack the requested detail, the system responds with `"This detail is not available in the uploaded files."` while still showing any P&ID diagram highlight
 
 ---
 
@@ -211,18 +215,19 @@ flowchart LR
 | Layer | Technology | Purpose |
 |-------|------------|---------|
 | **Frontend** | React 18 + Vite | SPA with hot reload |
-| **Styling** | Vanilla CSS + CSS variables | Dark theme, glassmorphism, mesh gradients |
-| **State** | Zustand | Global workspace/chat state |
-| **Backend** | FastAPI (Python 3.10+) | Async API, auto-generated OpenAPI docs |
+| **Styling** | Tailwind CSS + CSS variables | Dark theme, glassmorphism, mesh gradients |
+| **State** | Zustand | Global workspace, chat, and persisted detection state |
+| **Backend** | FastAPI (Python 3.11) | Async API, auto-generated OpenAPI docs |
 | **Orchestration** | Hand-written (no LangChain) | Full control over retrieval order and fallbacks |
 | **Vector Store** | Supabase (Postgres + pgvector) | HNSW index for cosine similarity, 3072-dim embeddings |
 | **Graph Store** | Neo4j AuraDB | Asset relationships, fault history, regulatory links |
-| **File Storage** | Supabase Storage | P&ID images, PDF storage with signed URLs |
+| **File Storage** | Supabase Storage | P&ID page images, PDF storage with public URLs |
 | **LLM** | Gemini Flash Lite | Fast, cost-effective generation |
 | **Embeddings** | `gemini-embedding-2` (3072-dim) | Semantic search |
-| **Symbol Detection** | YOLOv8 (custom-trained) | 16-class P&ID symbol taxonomy |
-| **OCR** | EasyOCR | Asset tag extraction from P&ID images |
-| **Document Parsing** | PyMuPDF | PDF text extraction and page rendering |
+| **Symbol Detection** | Faster R-CNN ResNet50-FPN-V2 (default) + YOLOv8 | 32 raw / 16 merged P&ID symbol classes |
+| **OCR** | EasyOCR (detection) + PaddleOCR 2.10.0 (`PP-OCRv4`, recognition-only) | Full-page text box detection + cropped tag recognition |
+| **Association** | SciPy Hungarian (`linear_sum_assignment`) + geometric scoring | Spatial symbol-to-tag matching (`matched`/`ambiguous`/`unmatched`) |
+| **Document Parsing** | PyMuPDF (`pymupdf`) | PDF text chunking and page-by-page P&ID rendering |
 
 ---
 
@@ -271,11 +276,33 @@ erDiagram
         uuid document_id FK
         text asset_tag
         text symbol_class
+        text raw_class
+        text detector_model
         numeric bbox_x
         numeric bbox_y
         numeric bbox_width
         numeric bbox_height
+        int page_number
         numeric confidence
+        numeric ocr_confidence
+        numeric association_score
+        text association_status
+        text page_image_url
+    }
+    pid_detections {
+        uuid id PK
+        uuid workspace_id FK
+        uuid document_id FK
+        int page_number
+        text symbol_class
+        text raw_class
+        text detector_model
+        text asset_tag
+        text ocr_text
+        numeric ocr_confidence
+        numeric association_score
+        text association_status
+        text page_image_url
     }
     maintenance_logs {
         uuid id PK
@@ -317,6 +344,7 @@ erDiagram
     workspaces ||--o{ documents : "contains"
     documents ||--o{ document_chunks : "chunked into"
     documents ||--o{ assets_registry : "detected in"
+    documents ||--o{ pid_detections : "raw detections"
     documents ||--o{ maintenance_logs : "parsed from"
     workspaces ||--o{ chat_sessions : "has"
     chat_sessions ||--o{ chat_messages : "contains"
@@ -327,7 +355,8 @@ erDiagram
 
 - **`document_type` denormalized** on `document_chunks` — enables single-query intent-boosted vector search without joins
 - **HNSW index** on `document_chunks.embedding` — `vector_cosine_ops`, tuned for sub-10ms retrieval
-- **`assets_registry`** stores normalized bbox coordinates (0–1) — resolution-independent, works at any zoom
+- **`assets_registry`** stores normalized bbox coordinates (0–1), `page_number`, `page_image_url`, and verified `matched` tags only (never `UNKNOWN-*` placeholders)
+- **`pid_detections`** (added in `database/migration_cv_upgrade.sql`) stores **all** CV detections (`matched`, `ambiguous`, and `unmatched`) for Detect UI persistence and inspection
 - **`maintenance_logs.synced_to_graph`** flag — tracks which rows have been pushed to Neo4j as fault event nodes
 - **`query_logs`** captures full pipeline timing split (retrieval_ms + generation_ms) — feeds analytics dashboard
 
@@ -341,33 +370,36 @@ All endpoints are prefixed with `/api/` via the Vite proxy in development.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `GET` | `/workspace/` | List all workspaces for authenticated user |
-| `POST` | `/workspace/` | Create a new workspace |
+| `GET` | `/workspace` | List all workspaces |
+| `POST` | `/workspace` | Create a new workspace |
+| `GET` | `/workspace/{id}/assets` | List detected assets for a workspace |
 | `GET` | `/workspace/{id}/documents` | List documents in workspace |
-| `GET` | `/workspace/{id}/sessions` | List chat sessions |
-| `POST` | `/workspace/{id}/sessions` | Create a new chat session |
-| `GET` | `/workspace/{id}/sessions/{sid}/messages` | Get session message history |
-| `DELETE` | `/workspace/{id}/sessions/{sid}` | Delete a chat session |
+| `GET` | `/workspace/{id}/chat-sessions` | List chat sessions |
+| `POST` | `/workspace/{id}/chat-sessions` | Create a new chat session |
+| `GET` | `/workspace/{id}/chat-sessions/{sid}/messages` | Get session message history |
+| `PATCH` | `/workspace/{id}/chat-sessions/{sid}` | Update chat session title |
+| `DELETE` | `/workspace/{id}/chat-sessions/{sid}` | Delete a chat session |
 
 ### Ingest
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `POST` | `/ingest/{workspace_id}/pdf` | Upload and process a PDF document |
-| `POST` | `/ingest/{workspace_id}/csv` | Upload a maintenance log CSV |
+| `POST` | `/ingest/pdf` | Upload and process a PDF (`OEM`, `SOP`, `FACTORIES_ACT` → chunks+embeddings; `PID` → page-by-page CV pipeline, max 1 P&ID per workspace) |
+| `POST` | `/ingest/csv` | Upload a maintenance log CSV |
+| `POST` | `/ingest/sync-graph` | Sync Postgres assets, maintenance logs, and extracted entities to Neo4j |
 
 ### Query
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `POST` | `/query/{workspace_id}` | Submit a query through the full RAG pipeline |
+| `POST` | `/query` | Submit a query (`workspace_id`, `query`, optional `session_id`) through the RAG pipeline |
 
 **Request body:**
 ```json
 {
+  "workspace_id": "uuid",
   "query": "What caused the vibration on valve ERV-6-87?",
-  "session_id": "uuid",
-  "user_id": "uuid"
+  "session_id": "uuid"
 }
 ```
 
@@ -379,12 +411,26 @@ All endpoints are prefixed with `/api/` via the Vite proxy in development.
     { "source_file": "valve_manual.pdf", "page_number": 14, "claim": "..." }
   ],
   "highlights": [
-    { "asset_tag": "ERV-6-87", "bbox_x": 0.45, "bbox_y": 0.32, "bbox_width": 0.03, "bbox_height": 0.02, "image_url": "..." }
+    {
+      "document_id": "uuid",
+      "asset_tag": "ERV-6-87",
+      "symbol_class": "motor_operated_valve",
+      "bbox_x": 0.45,
+      "bbox_y": 0.32,
+      "bbox_width": 0.03,
+      "bbox_height": 0.02,
+      "page_number": 1,
+      "confidence": 0.94,
+      "detector_model": "fasterrcnn",
+      "association_score": 0.89,
+      "image_url": "..."
+    }
   ],
   "flagged_claims": [],
   "confidence": 0.91,
   "asset_tags": ["ERV-6-87"],
-  "intents": ["fault_diagnosis"]
+  "intents": ["fault_diagnosis"],
+  "session_id": "uuid"
 }
 ```
 
@@ -392,8 +438,8 @@ All endpoints are prefixed with `/api/` via the Vite proxy in development.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `POST` | `/detect/{workspace_id}/pid` | Run YOLO + OCR on an uploaded P&ID image |
-| `GET` | `/detect/{workspace_id}/assets` | List all detected assets with bounding boxes |
+| `POST` | `/detect/pid` | Run symbol detection + EasyOCR text detect + PaddleOCR recognition + spatial association on an uploaded P&ID image (enforces 1 P&ID per workspace; returns `409` if one already exists) |
+| `GET` | `/detect/pid/{workspace_id}` | Fetch the workspace's latest P&ID image and persisted detections (used to keep Detect page state across navigation) |
 
 ### Analytics
 
@@ -410,9 +456,9 @@ All endpoints are prefixed with `/api/` via the Vite proxy in development.
 
 ---
 
-## 🎯 YOLO Symbol Detection
+## 🎯 P&ID CV & OCR Pipeline
 
-The CV pipeline uses a custom-trained **YOLOv8** model for P&ID symbol detection with a **16-class merged taxonomy**.
+The CV pipeline supports **Faster R-CNN ResNet50-FPN-V2** (default) and **YOLOv8** behind a unified `detect_symbols()` interface sharing one **16-class merged taxonomy** (`backend/app/cv/taxonomy.py`).
 
 ### Symbol Classes
 
@@ -434,34 +480,33 @@ The CV pipeline uses a custom-trained **YOLOv8** model for P&ID symbol detection
 | `insulated_pipe_section` | Insulated pipe segments | insulated_pipe_section |
 | `instrument_tap` | Instrument connections | instrument_tap_a/b/c |
 
-### Detection Pipeline
+### Detection & OCR Architecture
 
 ```
-P&ID Image
+P&ID Image (or rendered PDF page via PyMuPDF)
     │
-    ├──► YOLOv8 Inference (best.pt)
+    ├──► Symbol Detector (PID_DETECTOR = "fasterrcnn" | "yolo")
+    │         ├── Faster R-CNN ResNet50-FPN-V2 (fasterrcnn_digitizepid_best.pth, 33 classes, conf ≥ 0.75)
+    │         └── YOLOv8 (best.pt, 32 raw classes → 16 merged, conf ≥ 0.25)
+    │
+    ├──► Full-Page Text Detection (EasyOCR `reader.detect()`, boxes only)
     │         │
-    │         └── DetectedSymbol list
-    │              (class, bbox, confidence)
+    │         └──► Cropped Text Recognition (PaddleOCR 2.10.0 `det=False, rec=True, cls=False`)
+    │                   └── Valid P&ID tag regex & normalization (TextRegion list)
     │
-    ├──► EasyOCR Text Extraction
-    │         │
-    │         └── Text regions with coordinates
-    │
-    └──► Spatial Association
+    └──► Spatial Candidate-Ranking Association (`association.py`)
+              ├── Edge/center distance + containment + alignment + OCR confidence
+              ├── Global 1-to-1 assignment (SciPy Hungarian) + ambiguity margin check
               │
-              └── Match text nearest to each bounding box
-                       │
-                       └── assets_registry rows
-                            (asset_tag + bbox + symbol_class)
+              ├──► All detections (`matched` / `ambiguous` / `unmatched`) → `pid_detections`
+              └──► Verified `matched` tags only → `assets_registry`
 ```
 
-### Training Details
-- Architecture: YOLOv8 (Ultralytics)
-- Training: Google Colab (GPU)
-- Weights location: `backend/app/cv/weights/best.pt`
-- Minimum confidence threshold: 0.25
-- Bounding boxes: normalized (0–1 range), top-left origin
+### Model & OCR Configuration Details
+- **Faster R-CNN**: `fasterrcnn_resnet50_fpn_v2`, checkpoint `backend/app/cv/weights/fasterrcnn_digitizepid_best.pth` (`state_dict`, 33 classes including background), config `backend/app/cv/weights/fasterrcnn_deployment_config.json` (`image_min_size=1200`, `image_max_size=2000`, `confidence_threshold=0.75`, `max_detections_per_image=300`).
+- **YOLOv8**: `backend/app/cv/weights/best.pt`, `confidence_threshold=0.25`.
+- **OCR Stack** (from `research_artifacts/ocr/OCR2.ipynb`): EasyOCR text-box detector + PaddlePaddle `2.6.2` / PaddleOCR `2.10.0` (`PP-OCRv4` English recognition-only, `use_angle_cls=False`, `use_gpu=False`).
+- **Bounding boxes**: Normalized (`0–1` range), top-left origin, resolution-independent.
 
 ---
 
@@ -493,18 +538,26 @@ industry-brain/
 │       │   ├── verifier.py          # Post-gen citation verification
 │       │   └── prompts.py           # All system prompts (centralized)
 │       ├── cv/
-│       │   ├── detector.py       # YOLOv8 inference wrapper (singleton)
-│       │   ├── tag_reader.py     # EasyOCR text extraction + association
+│       │   ├── taxonomy.py        # Unified 32→16 symbol class mapping
+│       │   ├── detector.py        # Configurable dispatcher (Faster R-CNN / YOLO)
+│       │   ├── fasterrcnn_detector.py # Faster R-CNN ResNet50-FPN-V2 wrapper
+│       │   ├── paddle_recognizer.py   # PaddleOCR PP-OCRv4 recognition-only module
+│       │   ├── tag_reader.py      # EasyOCR detect() + PaddleOCR crop recognition
+│       │   ├── association.py     # Spatial candidate-ranking symbol–tag matcher
+│       │   ├── pipeline.py        # End-to-end CV orchestration & DB persistence
 │       │   └── weights/
-│       │       └── best.pt       # Trained YOLO weights (not in git)
+│       │       ├── fasterrcnn_deployment_config.json
+│       │       ├── fasterrcnn_digitizepid_best.pth  # (not in git)
+│       │       └── best.pt                          # (not in git)
 │       ├── db/
 │       │   └── supabase.py       # Supabase client singleton
 │       ├── graph/
 │       │   └── neo4j_client.py   # Neo4j async driver (lifespan-managed)
 │       ├── services/
-│       │   ├── ingest_service.py # Full document processing pipeline
+│       │   ├── ingest_service.py # PDF/CSV/P&ID-PDF processing pipeline
 │       │   └── llm.py            # Gemini client wrapper
 │       └── middleware/           # Workspace scoping middleware
+│   └── tests/                    # Unit & integration tests (unittest)
 │
 ├── frontend/
 │   ├── index.html
@@ -535,12 +588,17 @@ industry-brain/
 │           └── SettingsPage.jsx  # Workspace settings
 │
 ├── database/
-│   └── schema.sql               # Full Postgres schema with RLS policies
+│   ├── schema.sql                       # Full Postgres schema with RLS policies
+│   ├── migration_add_chat_metadata.sql  # Chat message metadata JSONB column
+│   └── migration_cv_upgrade.sql         # pid_detections table & assets_registry CV columns
 │
 ├── ml/
 │   ├── training/                # YOLOv8 training scripts (Colab)
 │   ├── inference/               # Local inference/testing scripts
 │   └── dataset_scripts/         # Label remapping, data.yaml
+│
+├── research_artifacts/
+│   └── ocr/                     # OCR2.ipynb & benchmark validation CSVs
 │
 ├── docs/
 │   └── PROJECT.md               # Full architecture & design document
@@ -593,15 +651,16 @@ uvicorn app.main:app --reload
 # API docs available at: http://localhost:8000/docs
 ```
 
-> **YOLO Weights**: Copy your trained `best.pt` into `backend/app/cv/weights/best.pt`. Without this file, the `/detect` endpoints will return a 500 error.
+> **Model Weights**: Copy `fasterrcnn_digitizepid_best.pth` (for the default Faster R-CNN detector) and/or `best.pt` (for YOLOv8) into `backend/app/cv/weights/`. Note that `paddlepaddle==2.6.2` requires `numpy==1.26.4` and `opencv-python<4.11` (pinned in `requirements.txt`).
 
 ### 3. Database Setup
 
-Apply the schema to your Supabase project:
+Apply the schema and migrations to your Supabase project:
 
 1. Open your Supabase project → **SQL Editor**
-2. Paste and run the contents of `database/schema.sql`
-3. This creates all tables, indexes, RLS policies, and the `match_document_chunks` RPC function
+2. Run `database/schema.sql` (creates core tables, indexes, RLS policies, and `match_document_chunks`)
+3. Run `database/migration_add_chat_metadata.sql` (adds `chat_messages.metadata` for persisted citations/highlights)
+4. Run `database/migration_cv_upgrade.sql` (adds `pid_detections` table and CV metadata columns on `assets_registry`)
 
 ### 4. Frontend Setup
 
@@ -643,6 +702,10 @@ LLM_MODEL=gemini-flash-lite-latest
 LLM_TEMPERATURE=0.2
 SIMILARITY_FLOOR=0.72
 VECTOR_MATCH_COUNT=8
+# P&ID Computer Vision (optional — these are the defaults)
+PID_DETECTOR=fasterrcnn
+FRCNN_CONFIDENCE=0.75
+YOLO_CONFIDENCE=0.25
 ```
 
 > ⚠️ **Never commit `.env` to git.** The `.gitignore` already excludes it, but double-check before pushing.
@@ -651,7 +714,7 @@ VECTOR_MATCH_COUNT=8
 
 ## ⚙️ Configuration Tuning
 
-All RAG parameters can be tuned via environment variables without code changes:
+All RAG and Computer Vision parameters can be tuned via environment variables without code changes:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -666,6 +729,27 @@ All RAG parameters can be tuned via environment variables without code changes:
 | `CHUNK_SOFT_LIMIT` | `500` | Soft token limit per chunk (~chars/4) |
 | `CHUNK_HARD_LIMIT` | `800` | Hard cap for chunk truncation |
 | `EMBEDDING_BATCH_SIZE` | `50` | Chunks embedded per API batch call |
+| `PID_DETECTOR` | `fasterrcnn` | Symbol detector backend (`fasterrcnn` or `yolo`) |
+| `FRCNN_CONFIDENCE` | `0.75` | Minimum score for Faster R-CNN detections |
+| `YOLO_CONFIDENCE` | `0.25` | Minimum score for YOLOv8 detections |
+| `PID_PDF_RENDER_DPI` | `200` | Render DPI for P&ID PDF page rasterization |
+| `ASSOCIATION_MAX_DISTANCE` | `3.0` | Max symbol-to-tag gap (in symbol-diagonal units) |
+| `ASSOCIATION_MIN_SCORE` | `0.35` | Minimum spatial score to associate a tag |
+| `ASSOCIATION_AMBIGUITY_MARGIN` | `0.12` | Score margin below which competing tags are marked `ambiguous` |
+
+---
+
+## 🧪 Running Tests & Builds
+
+```bash
+# Backend unit & pipeline tests
+cd backend
+python -m unittest discover -s tests -v
+
+# Frontend production build check
+cd frontend
+npm run build
+```
 
 ---
 
