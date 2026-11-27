@@ -1,0 +1,63 @@
+{
+    "model_name": "Faster R-CNN ResNet50 FPN V2",
+    "architecture": "fasterrcnn_resnet50_fpn_v2",
+    "dataset": "DigitizePID_32class",
+    "num_classes": 33,
+    "num_foreground_classes": 32,
+    "class_mapping": {
+        "0": "background",
+        "1": "Symbol_1",
+        "2": "Symbol_2",
+        "3": "Symbol_3",
+        "4": "Symbol_4",
+        "5": "Symbol_5",
+        "6": "Symbol_6",
+        "7": "Symbol_7",
+        "8": "Symbol_8",
+        "9": "Symbol_9",
+        "10": "Symbol_10",
+        "11": "Symbol_11",
+        "12": "Symbol_12",
+        "13": "Symbol_13",
+        "14": "Symbol_14",
+        "15": "Symbol_15",
+        "16": "Symbol_16",
+        "17": "Symbol_17",
+        "18": "Symbol_18",
+        "19": "Symbol_19",
+        "20": "Symbol_20",
+        "21": "Symbol_21",
+        "22": "Symbol_22",
+        "23": "Symbol_23",
+        "24": "Symbol_24",
+        "25": "Symbol_25",
+        "26": "Symbol_26",
+        "27": "Symbol_27",
+        "28": "Symbol_28",
+        "29": "Symbol_29",
+        "30": "Symbol_30",
+        "31": "Symbol_31",
+        "32": "Symbol_32"
+    },
+    "input_configuration": {
+        "image_min_size": 1200,
+        "image_max_size": 2000,
+        "input_format": "RGB",
+        "normalization": "Torchvision GeneralizedRCNNTransform"
+    },
+    "detection_configuration": {
+        "confidence_threshold": 0.75,
+        "max_detections_per_image": 300
+    },
+    "training_information": {
+        "best_epoch": 30,
+        "best_validation_map_50_95": 0.78716,
+        "test_map_50_95": 0.7986,
+        "test_map_50": 0.9459,
+        "test_map_75": 0.9162
+    },
+    "framework": {
+        "pytorch_version": "2.14.1+cu130",
+        "torchvision_version": "0.29.1+cu130"
+    }
+}

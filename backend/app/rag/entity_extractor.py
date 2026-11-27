@@ -17,8 +17,8 @@ from app.services import llm
 
 logger = logging.getLogger(__name__)
 
-# Regex fallback for asset tag patterns: 2-4 uppercase letters + hyphen + 2-6 digits
-_ASSET_TAG_RE = re.compile(r"\b([A-Z]{2,4}-\d{2,6})\b")
+# Regex fallback for asset tag patterns: e.g. P-101, PT-101, QR-76429, FIT-100A
+_ASSET_TAG_RE = re.compile(r"\b([A-Z]-\d{2,6}[A-Z]?|[A-Z]{2,5}-\d{2,6}[A-Z]?)\b")
 
 # Safety keywords that trigger regulatory document boosting
 _SAFETY_KEYWORDS = frozenset({
@@ -35,19 +35,19 @@ async def extract_query_entities(query: str) -> QueryEntities:
 
     Uses an LLM call with regex fallback for asset tags.
     """
-    # Run LLM extraction
-    result = await llm.chat_completion(
-        system_prompt=ENTITY_EXTRACTION_PROMPT,
-        user_prompt=query,
-        temperature=0.0,  # Deterministic extraction
-    )
-
-    raw: str = result.data
     asset_tags: list[str] = []
     intents: list[Intent] = []
     has_safety: bool = False
 
+    # Run LLM extraction (fall back cleanly to regex/keyword rules on API errors)
     try:
+        result = await llm.chat_completion(
+            system_prompt=ENTITY_EXTRACTION_PROMPT,
+            user_prompt=query,
+            temperature=0.0,  # Deterministic extraction
+        )
+        raw: str = result.data
+
         # Strip markdown fences if the model wraps output
         if raw.startswith("```"):
             raw = raw.split("\n", 1)[1].rsplit("```", 1)[0]
@@ -62,17 +62,23 @@ async def extract_query_entities(query: str) -> QueryEntities:
             except ValueError:
                 continue
 
-    except (json.JSONDecodeError, KeyError, TypeError) as e:
-        logger.warning("LLM entity extraction failed to parse: %s — falling back to regex", e)
+    except Exception as e:
+        logger.warning("LLM entity extraction failed: %s — falling back to regex/keywords", e)
+
+    # Navigation keyword heuristic fallback when LLM extraction fails
+    query_lower = query.lower()
+    if not intents and any(
+        kw in query_lower for kw in ("locate", "where is", "find ", "show ", "highlight", "position")
+    ):
+        intents.append(Intent.NAVIGATION)
 
     # Regex fallback: catch asset tags the LLM might have missed
-    regex_tags = _ASSET_TAG_RE.findall(query)
+    regex_tags = _ASSET_TAG_RE.findall(query.upper())
     for tag in regex_tags:
         if tag not in asset_tags:
             asset_tags.append(tag)
 
     # Keyword-based safety detection as fallback/supplement
-    query_lower = query.lower()
     if not has_safety:
         has_safety = any(kw in query_lower for kw in _SAFETY_KEYWORDS)
 

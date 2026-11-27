@@ -109,21 +109,58 @@ class HighlightCoordinates:
     page_number: int | None
     image_width: int | None
     image_height: int | None
+    symbol_class: str | None = None
+    confidence: float | None = None
+    detector_model: str | None = None
+    association_score: float | None = None
+    page_image_url: str | None = None
 
 
 @dataclass
 class DetectedSymbol:
-    """A single symbol detected by YOLO on a P&ID diagram."""
+    """A single symbol detected on a P&ID diagram (YOLO or Faster R-CNN)."""
     symbol_class: str       # Merged 16-class taxonomy label
-    raw_class: str           # Original YOLO class name before merging
-    confidence: float        # 0–1 detection confidence
+    raw_class: str          # Original class name before merging
+    confidence: float       # 0–1 detection confidence
+    bbox_x: float           # Normalized top-left x (0–1)
+    bbox_y: float           # Normalized top-left y (0–1)
+    bbox_width: float       # Normalized width (0–1)
+    bbox_height: float      # Normalized height (0–1)
+    image_width: int        # Original image width in pixels
+    image_height: int       # Original image height in pixels
+    asset_tag: str = ""             # Populated only when matched via association
+    detector_model: str = ""        # "fasterrcnn" | "yolo"
+    ocr_text: str = ""              # Raw or candidate OCR text
+    ocr_confidence: float = 0.0     # Recognition confidence (0–1)
+    association_score: float = 0.0  # Spatial symbol-tag candidate score (0–1)
+    association_status: str = ""    # "matched" | "ambiguous" | "unmatched"
+
+
+@dataclass
+class TextRegion:
+    """A text region detected on a P&ID diagram and recognized via PaddleOCR."""
     bbox_x: float            # Normalized top-left x (0–1)
     bbox_y: float            # Normalized top-left y (0–1)
     bbox_width: float        # Normalized width (0–1)
     bbox_height: float       # Normalized height (0–1)
-    image_width: int         # Original image width in pixels
-    image_height: int        # Original image height in pixels
-    asset_tag: str = ""      # Populated by OCR tag reader
+    pixel_bbox: tuple[int, int, int, int] = (0, 0, 0, 0)  # (x1, y1, x2, y2)
+    raw_text: str = ""
+    normalized_tag: str = ""
+    is_tag_pattern: bool = False
+    det_confidence: float = 0.0
+    ocr_confidence: float = 0.0
+    recognition_engine: str = "paddleocr"
+
+
+@dataclass
+class PIDProcessingResult:
+    """Structured result from the full P&ID CV pipeline on one page/image."""
+    detections: list[DetectedSymbol] = field(default_factory=list)
+    text_regions: list[TextRegion] = field(default_factory=list)
+    matched_count: int = 0
+    ambiguous_count: int = 0
+    unmatched_count: int = 0
+    detector_model: str = ""
 
 
 @dataclass
@@ -206,6 +243,10 @@ class HighlightResponse(BaseModel):
     image_width: int | None = None
     image_height: int | None = None
     image_url: str | None = None
+    symbol_class: str | None = None
+    confidence: float | None = None
+    detector_model: str | None = None
+    association_score: float | None = None
 
 
 class FlaggedClaimResponse(BaseModel):

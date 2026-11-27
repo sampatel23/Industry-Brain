@@ -35,6 +35,16 @@ export default function DocumentsPage() {
 
   useEffect(() => { fetchDocs(); }, [workspaceId]);
 
+  const hasCompletedPID = documents.some(
+    (d) => d.document_type === 'PID' && d.processing_status === 'completed'
+  );
+
+  useEffect(() => {
+    if (hasCompletedPID && selectedType === 'PID') {
+      setSelectedType('SOP');
+    }
+  }, [hasCompletedPID, selectedType]);
+
   const handlePDFUpload = async (file) => {
     if (!workspaceId) { setError('Set a workspace first'); return; }
     setUploading(true);
@@ -118,19 +128,26 @@ export default function DocumentsPage() {
           <div className="flex flex-col">
             <h2 className="text-base font-semibold text-text-primary mb-2">Upload PDF</h2>
             <div className="flex flex-wrap gap-2 mb-3">
-              {DOC_TYPES.map((t) => (
-                <button
-                  key={t}
-                  onClick={() => setSelectedType(t)}
-                  className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors
-                    ${selectedType === t
-                      ? 'bg-accent-blue/20 text-accent-blue border border-accent-blue/30'
-                      : 'bg-bg-card text-text-secondary border border-border hover:border-border-light'
-                    }`}
-                >
-                  {t}
-                </button>
-              ))}
+              {DOC_TYPES.map((t) => {
+                const disabledPid = t === 'PID' && hasCompletedPID;
+                return (
+                  <button
+                    key={t}
+                    disabled={disabledPid}
+                    onClick={() => setSelectedType(t)}
+                    title={disabledPid ? 'Only 1 P&ID per workspace is allowed right now' : undefined}
+                    className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors
+                      ${disabledPid
+                        ? 'bg-bg-tertiary text-text-muted border border-border opacity-50 cursor-not-allowed'
+                        : selectedType === t
+                          ? 'bg-accent-blue/20 text-accent-blue border border-accent-blue/30'
+                          : 'bg-bg-card text-text-secondary border border-border hover:border-border-light'
+                      }`}
+                  >
+                    {disabledPid ? 'PID (1/1)' : t}
+                  </button>
+                );
+              })}
             </div>
             <div className="mt-auto">
               <FileUpload

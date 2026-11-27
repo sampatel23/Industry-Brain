@@ -43,25 +43,30 @@ async def retrieve_graph_context(
     ctx = GraphContext()
 
     for tag in asset_tags:
-        # ── Graph traversal ──
-        records = await neo4j_client.run_query(
-            """
-            MATCH (a:Asset {workspace_id: $workspace_id, tag: $tag})
-            OPTIONAL MATCH (a)-[:HAD_FAULT]->(f:FaultEvent)
-            OPTIONAL MATCH (a)-[:GOVERNED_BY]->(r:RegulatoryRule)
-            OPTIONAL MATCH (a)-[:DOCUMENTED_IN]->(p:Procedure)
-            RETURN a {.tag, .symbol_class, .workspace_id} AS asset,
-                   collect(DISTINCT f {.*}) AS faults,
-                   collect(DISTINCT r {.*}) AS rules,
-                   collect(DISTINCT p {.*}) AS procedures
-            """,
-            {"workspace_id": workspace_id, "tag": tag},
-        )
-
         # ── Coordinates from Postgres (deterministic, NOT LLM) ──
-        highlight = await _fetch_asset_coordinates(workspace_id, tag)
-        if highlight:
-            ctx.highlights.append(highlight)
+        highlights = await _fetch_asset_coordinates(workspace_id, tag)
+        if highlights:
+            ctx.highlights.extend(highlights)
+
+        # ── Graph traversal (non-fatal if Neo4j Aura is idle/unreachable) ──
+        records = []
+        try:
+            records = await neo4j_client.run_query(
+                """
+                MATCH (a:Asset {workspace_id: $workspace_id, tag: $tag})
+                OPTIONAL MATCH (a)-[:HAD_FAULT]->(f:FaultEvent)
+                OPTIONAL MATCH (a)-[:GOVERNED_BY]->(r:RegulatoryRule)
+                OPTIONAL MATCH (a)-[:DOCUMENTED_IN]->(p:Procedure)
+                RETURN a {.tag, .symbol_class, .workspace_id} AS asset,
+                       collect(DISTINCT f {.*}) AS faults,
+                       collect(DISTINCT r {.*}) AS rules,
+                       collect(DISTINCT p {.*}) AS procedures
+                """,
+                {"workspace_id": workspace_id, "tag": tag},
+            )
+        except Exception as e:
+            logger.warning("Neo4j query failed for asset %s (continuing with Postgres/vector): %s", tag, e)
+            continue
 
         if not records:
             logger.info("No graph node found for asset %s in workspace %s", tag, workspace_id)
@@ -139,34 +144,70 @@ async def retrieve_graph_context(
 async def _fetch_asset_coordinates(
     workspace_id: str,
     asset_tag: str,
-) -> HighlightCoordinates | None:
+) -> list[HighlightCoordinates]:
     """
-    Fetch bounding box coordinates from assets_registry (Postgres).
+    Fetch all matching bounding box coordinates from assets_registry (Postgres)
+    across all P&ID drawings and pages for the workspace.
 
-    These come directly from YOLO detection — deterministic, never LLM-generated.
+    These come directly from CV symbol detection + tag association — never LLM-generated.
     """
     sb = get_supabase()
-    result = (
-        sb.table("assets_registry")
-        .select("document_id, asset_tag, bbox_x, bbox_y, bbox_width, bbox_height, page_number, image_width, image_height")
-        .eq("workspace_id", workspace_id)
-        .eq("asset_tag", asset_tag)
-        .limit(1)
-        .execute()
+    ext_cols = (
+        "document_id, asset_tag, symbol_class, bbox_x, bbox_y, bbox_width, bbox_height, "
+        "page_number, image_width, image_height, confidence, detector_model, "
+        "association_score, page_image_url"
     )
+    base_cols = (
+        "document_id, asset_tag, symbol_class, bbox_x, bbox_y, bbox_width, bbox_height, "
+        "page_number, image_width, image_height, confidence"
+    )
+
+    try:
+        result = (
+            sb.table("assets_registry")
+            .select(ext_cols)
+            .eq("workspace_id", workspace_id)
+            .eq("asset_tag", asset_tag)
+            .order("page_number", desc=False)
+            .execute()
+        )
+    except Exception as e:
+        if any(c in str(e) for c in ("PGRST204", "42703", "does not exist", "Could not find")):
+            result = (
+                sb.table("assets_registry")
+                .select(base_cols)
+                .eq("workspace_id", workspace_id)
+                .eq("asset_tag", asset_tag)
+                .order("page_number", desc=False)
+                .execute()
+            )
+        else:
+            raise
 
     if not result.data:
-        return None
+        return []
 
-    row = result.data[0]
-    return HighlightCoordinates(
-        document_id=row["document_id"],
-        asset_tag=row["asset_tag"],
-        bbox_x=float(row.get("bbox_x") or 0),
-        bbox_y=float(row.get("bbox_y") or 0),
-        bbox_width=float(row.get("bbox_width") or 0),
-        bbox_height=float(row.get("bbox_height") or 0),
-        page_number=row.get("page_number"),
-        image_width=row.get("image_width"),
-        image_height=row.get("image_height"),
-    )
+    highlights: list[HighlightCoordinates] = []
+    for row in result.data:
+        highlights.append(HighlightCoordinates(
+            document_id=row["document_id"],
+            asset_tag=row["asset_tag"],
+            bbox_x=float(row.get("bbox_x") or 0),
+            bbox_y=float(row.get("bbox_y") or 0),
+            bbox_width=float(row.get("bbox_width") or 0),
+            bbox_height=float(row.get("bbox_height") or 0),
+            page_number=row.get("page_number"),
+            image_width=row.get("image_width"),
+            image_height=row.get("image_height"),
+            symbol_class=row.get("symbol_class"),
+            confidence=float(row["confidence"]) if row.get("confidence") is not None else None,
+            detector_model=row.get("detector_model"),
+            association_score=(
+                float(row["association_score"])
+                if row.get("association_score") is not None
+                else None
+            ),
+            page_image_url=row.get("page_image_url"),
+        ))
+
+    return highlights

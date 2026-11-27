@@ -9,7 +9,14 @@ google-generativeai
 pymupdf
 easyocr
 python-multipart
-numpy
+numpy==1.26.4
+opencv-python<4.11
+scipy
 httpx
+torch
+torchvision
 ultralytics
 Pillow
+tenacity
+paddlepaddle==2.6.2
+paddleocr==2.10.0

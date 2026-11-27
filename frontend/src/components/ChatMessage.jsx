@@ -59,7 +59,7 @@ function PIDImagePreview({ highlights }) {
             <div className="flex items-center gap-1.5">
               <ImageIcon className="w-3.5 h-3.5 text-accent-cyan" />
               <span className="text-[10px] font-medium text-white/90 uppercase tracking-wider">
-                P&ID — {hlList.length} asset{hlList.length !== 1 ? 's' : ''} highlighted
+                P&amp;ID{hlList[0]?.page_number ? ` Page ${hlList[0].page_number}` : ''} — {hlList.length} asset{hlList.length !== 1 ? 's' : ''} highlighted
               </span>
             </div>
             <button
@@ -156,6 +156,7 @@ function PIDImagePreview({ highlights }) {
 export default function ChatMessage({ message }) {
   const isUser = message.role === 'user';
   const setHighlights = useAppStore((s) => s.setActiveHighlights);
+  const setDiagramSrc = useAppStore((s) => s.setActiveDiagramUrl);
 
   if (isUser) {
     return (
@@ -214,10 +215,15 @@ export default function ChatMessage({ message }) {
             <button
               key={tag}
               onClick={() => {
-                // Highlight this asset on the diagram
+                // Highlight this asset on the diagram (and switch page if needed)
                 if (message.highlights) {
                   const match = message.highlights.filter((h) => h.asset_tag === tag);
-                  if (match.length) setHighlights(match);
+                  if (match.length) {
+                    setHighlights(match);
+                    if (match[0].image_url) {
+                      setDiagramSrc(match[0].image_url);
+                    }
+                  }
                 }
               }}
               className="px-2 py-0.5 rounded-md text-[11px] font-mono font-medium

@@ -39,7 +39,8 @@ export default function ChatPage() {
   const deleteChatSession = useAppStore((s) => s.deleteChatSession);
 
   const scrollRef = useRef(null);
-  const [diagramSrc, setDiagramSrc] = useState('');
+  const diagramSrc = useAppStore((s) => s.activeDiagramUrl);
+  const setDiagramSrc = useAppStore((s) => s.setActiveDiagramUrl);
   const [historyCollapsed, setHistoryCollapsed] = useState(false);
   const [searchHistory, setSearchHistory] = useState('');
 

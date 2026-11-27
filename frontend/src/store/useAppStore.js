@@ -5,7 +5,12 @@
  */
 
 import { create } from 'zustand';
-import { listChatSessions, fetchSessionMessages, deleteChatSession as deleteChatSessionApi } from '../api/client';
+import {
+  listChatSessions,
+  fetchSessionMessages,
+  deleteChatSession as deleteChatSessionApi,
+  fetchLatestPID as fetchLatestPIDApi,
+} from '../api/client';
 
 const useAppStore = create((set, get) => ({
   // ── Workspace ──────────────────────────────────────────────
@@ -16,10 +21,21 @@ const useAppStore = create((set, get) => ({
   
   fetchWorkspaces: async () => {
     try {
-      const res = await fetch('http://localhost:8000/workspace');
+      const res = await fetch('/api/workspace');
       if (res.ok) {
         const data = await res.json();
-        set({ workspaces: data.workspaces || [] });
+        const list = data.workspaces || [];
+        set({ workspaces: list });
+
+        const currentId = get().workspaceId;
+        const exists = list.some((w) => w.id === currentId);
+        if (!exists) {
+          if (list.length > 0) {
+            get().setWorkspace(list[0].id, list[0].name);
+          } else {
+            get().setWorkspace('', '');
+          }
+        }
       }
     } catch (e) {
       console.error("Failed to fetch workspaces:", e);
@@ -35,8 +51,11 @@ const useAppStore = create((set, get) => ({
       workspaceName: name,
       messages: [],
       activeHighlights: [],
+      activeDiagramUrl: '',
       chatSessions: [],
       activeChatSessionId: null,
+      detectResult: null,
+      detectLoadedWorkspace: '',
     });
     // Auto-fetch chat sessions for the new workspace
     if (id) {
@@ -95,6 +114,7 @@ const useAppStore = create((set, get) => ({
       activeChatSessionId: null,
       messages: [],
       activeHighlights: [],
+      activeDiagramUrl: '',
     });
   },
 
@@ -123,6 +143,7 @@ const useAppStore = create((set, get) => ({
   messages: [],
   isQuerying: false,
   activeHighlights: [],
+  activeDiagramUrl: '',
 
   addMessage: (role, content, metadata = {}) => {
     set((state) => ({
@@ -143,7 +164,41 @@ const useAppStore = create((set, get) => ({
 
   setActiveHighlights: (highlights) => set({ activeHighlights: highlights }),
 
-  clearChat: () => set({ messages: [], activeHighlights: [] }),
+  setActiveDiagramUrl: (url) => set({ activeDiagramUrl: url }),
+
+  clearChat: () => set({ messages: [], activeHighlights: [], activeDiagramUrl: '' }),
+
+  // ── P&ID Detection State (persisted across tab navigation) ──
+  detectResult: null,
+  detectLoadedWorkspace: '',
+  detectLoading: false,
+
+  setDetectResult: (wsId, result) =>
+    set({
+      detectResult: result,
+      detectLoadedWorkspace: wsId,
+    }),
+
+  fetchLatestPID: async (wsId, { force = false } = {}) => {
+    if (!wsId) return null;
+    if (!force && get().detectLoadedWorkspace === wsId && get().detectResult !== null) {
+      return get().detectResult;
+    }
+    set({ detectLoading: true });
+    try {
+      const data = await fetchLatestPIDApi(wsId);
+      set({
+        detectResult: data?.document_id ? data : null,
+        detectLoadedWorkspace: wsId,
+      });
+      return data;
+    } catch (e) {
+      console.error('Failed to load latest P&ID detections:', e);
+      return null;
+    } finally {
+      set({ detectLoading: false });
+    }
+  },
 
   // ── Sidebar ────────────────────────────────────────────────
   sidebarCollapsed: false,

@@ -71,7 +71,22 @@ async def process_query(
         workspace_id, query, entities.intents, entities.has_safety_keywords,
     )
 
-    graph_ctx, vector_chunks = await asyncio.gather(graph_task, vector_task)
+    graph_ctx, vector_result = await asyncio.gather(
+        graph_task, vector_task, return_exceptions=True
+    )
+    if isinstance(graph_ctx, Exception):
+        logger.warning("Graph retrieval failed: %s", graph_ctx)
+        from app.models import GraphContext
+        graph_ctx = GraphContext()
+
+    if isinstance(vector_result, Exception):
+        if Intent.NAVIGATION in entities.intents and graph_ctx.highlights and entities.asset_tags:
+            logger.warning("Vector retrieval failed during navigation query (continuing with highlights): %s", vector_result)
+            vector_chunks = []
+        else:
+            raise vector_result
+    else:
+        vector_chunks = vector_result
     retrieval_ms = int((time.perf_counter() - retrieval_start) * 1000)
 
     # ── Step 3: Hydrate graph-pointed references ──
@@ -106,28 +121,7 @@ async def process_query(
         and graph_ctx.highlights
         and entities.asset_tags
     ):
-        doc_urls = {}
-        doc_ids = list({h.document_id for h in graph_ctx.highlights})
-        sb = get_supabase()
-        result = sb.table("documents").select("id, storage_path").in_("id", doc_ids).execute()
-        for row in result.data:
-            doc_urls[row["id"]] = row["storage_path"]
-
-        highlights = [
-            HighlightResponse(
-                document_id=h.document_id,
-                asset_tag=h.asset_tag,
-                bbox_x=h.bbox_x,
-                bbox_y=h.bbox_y,
-                bbox_width=h.bbox_width,
-                bbox_height=h.bbox_height,
-                page_number=h.page_number,
-                image_width=h.image_width,
-                image_height=h.image_height,
-                image_url=doc_urls.get(h.document_id),
-            )
-            for h in graph_ctx.highlights
-        ]
+        highlights = _build_highlight_responses(graph_ctx.highlights)
         tags_str = ", ".join(entities.asset_tags)
         answer_text = (
             f"I've highlighted **{tags_str}** on the P&ID diagram. "
@@ -160,7 +154,48 @@ async def process_query(
         )
         return response
 
-    # ── Step 5: Generate answer ──
+    # ── Step 5: Generate answer (or refuse cleanly if no document context exists) ──
+    has_document_context = bool(
+        all_chunks
+        or graph_ctx.faults
+        or graph_ctx.procedures
+        or graph_ctx.rules
+    )
+
+    if not has_document_context:
+        highlights = _build_highlight_responses(graph_ctx.highlights)
+        pid_image_url = None if highlights else _fetch_fallback_pid_url(workspace_id)
+
+        answer_text = "This detail is not available in the uploaded files."
+        if highlights:
+            tags_str = ", ".join(dict.fromkeys(h.asset_tag for h in highlights if h.asset_tag))
+            answer_text += (
+                f"\n\n*(However, **{tags_str}** was detected on your uploaded P&ID diagram and highlighted in the viewer.)*"
+            )
+
+        response = QueryResponse(
+            answer=answer_text,
+            citations=[],
+            highlights=highlights,
+            flagged_claims=[],
+            confidence=0.0,
+            asset_tags=entities.asset_tags,
+            intents=[i.value for i in entities.intents],
+            pid_image_url=pid_image_url,
+        )
+        total_ms = int((time.perf_counter() - pipeline_start) * 1000)
+        await _log_query(
+            workspace_id=workspace_id,
+            user_id=user_id,
+            query=query,
+            response=response,
+            retrieval_ms=retrieval_ms,
+            generation_ms=0,
+            entities=entities,
+        )
+        logger.info("No uploaded-file context matched in %d ms for query=%r", total_ms, query[:80])
+        return response
+
     generation_start = time.perf_counter()
     raw_answer = await generator.generate_answer(query, context)
     generation_ms = int((time.perf_counter() - generation_start) * 1000)
@@ -169,48 +204,12 @@ async def process_query(
     verified = await verifier.verify_citations(raw_answer, all_chunks)
 
     # ── Step 7: Assemble response ──
-    doc_urls = {}
-    if graph_ctx.highlights:
-        doc_ids = list({h.document_id for h in graph_ctx.highlights})
-        sb = get_supabase()
-        result = sb.table("documents").select("id, storage_path").in_("id", doc_ids).execute()
-        for row in result.data:
-            doc_urls[row["id"]] = row["storage_path"]
-
-    highlights = [
-        HighlightResponse(
-            document_id=h.document_id,
-            asset_tag=h.asset_tag,
-            bbox_x=h.bbox_x,
-            bbox_y=h.bbox_y,
-            bbox_width=h.bbox_width,
-            bbox_height=h.bbox_height,
-            page_number=h.page_number,
-            image_width=h.image_width,
-            image_height=h.image_height,
-            image_url=doc_urls.get(h.document_id),
-        )
-        for h in graph_ctx.highlights
-    ]
+    highlights = _build_highlight_responses(graph_ctx.highlights)
 
     # ── Fallback: if no highlights but workspace has a P&ID, attach its image_url ──
     # This ensures the diagram viewer always shows the P&ID when one exists,
     # even if the queried asset wasn't found in assets_registry.
-    pid_image_url = None
-    if not highlights:
-        sb = get_supabase()
-        pid_doc = (
-            sb.table("documents")
-            .select("id, storage_path")
-            .eq("workspace_id", workspace_id)
-            .eq("document_type", "PID")
-            .eq("processing_status", "completed")
-            .order("created_at", desc=True)
-            .limit(1)
-            .execute()
-        )
-        if pid_doc.data and pid_doc.data[0].get("storage_path"):
-            pid_image_url = pid_doc.data[0]["storage_path"]
+    pid_image_url = None if highlights else _fetch_fallback_pid_url(workspace_id)
 
     citations = [
         CitationResponse(
@@ -262,6 +261,97 @@ async def process_query(
     )
 
     return response
+
+
+def _fetch_fallback_pid_url(workspace_id: str) -> str | None:
+    """Return page 1 image URL of the workspace's latest completed P&ID, if any."""
+    sb = get_supabase()
+    pid_doc = (
+        sb.table("documents")
+        .select("id, storage_path, metadata")
+        .eq("workspace_id", workspace_id)
+        .eq("document_type", "PID")
+        .eq("processing_status", "completed")
+        .order("created_at", desc=True)
+        .limit(1)
+        .execute()
+    )
+    if pid_doc.data:
+        row = pid_doc.data[0]
+        meta = _parse_metadata(row.get("metadata"))
+        page_images = meta.get("page_images") or {}
+        return page_images.get("1") or row.get("storage_path")
+    return None
+
+
+def _parse_metadata(raw_meta: Any) -> dict[str, Any]:
+    """Safely normalize documents.metadata (dict or JSON string) into a dict."""
+    if isinstance(raw_meta, dict):
+        return raw_meta
+    if isinstance(raw_meta, str):
+        try:
+            parsed = json.loads(raw_meta)
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def _build_highlight_responses(highlights: list[Any]) -> list[HighlightResponse]:
+    """Resolve page-aware P&ID image URLs and build HighlightResponse objects."""
+    if not highlights:
+        return []
+
+    doc_urls: dict[str, str] = {}
+    page_urls: dict[tuple[str, int], str] = {}
+    missing_url_doc_ids = list({
+        h.document_id for h in highlights if not getattr(h, "page_image_url", None)
+    })
+
+    if missing_url_doc_ids:
+        sb = get_supabase()
+        result = (
+            sb.table("documents")
+            .select("id, storage_path, metadata")
+            .in_("id", missing_url_doc_ids)
+            .execute()
+        )
+        for row in (result.data or []):
+            doc_id = row["id"]
+            if row.get("storage_path"):
+                doc_urls[doc_id] = row["storage_path"]
+            meta = _parse_metadata(row.get("metadata"))
+            for page_key, url in (meta.get("page_images") or {}).items():
+                try:
+                    page_urls[(doc_id, int(page_key))] = url
+                except (ValueError, TypeError):
+                    continue
+
+    responses: list[HighlightResponse] = []
+    for h in highlights:
+        page_num = h.page_number or 1
+        image_url = (
+            getattr(h, "page_image_url", None)
+            or page_urls.get((h.document_id, page_num))
+            or doc_urls.get(h.document_id)
+        )
+        responses.append(HighlightResponse(
+            document_id=h.document_id,
+            asset_tag=h.asset_tag,
+            bbox_x=h.bbox_x,
+            bbox_y=h.bbox_y,
+            bbox_width=h.bbox_width,
+            bbox_height=h.bbox_height,
+            page_number=h.page_number,
+            image_width=h.image_width,
+            image_height=h.image_height,
+            image_url=image_url,
+            symbol_class=getattr(h, "symbol_class", None),
+            confidence=getattr(h, "confidence", None),
+            detector_model=getattr(h, "detector_model", None),
+            association_score=getattr(h, "association_score", None),
+        ))
+    return responses
 
 
 def _deduplicate_chunks(

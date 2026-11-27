@@ -14,11 +14,21 @@ import csv
 import io
 import json
 import logging
+import tempfile
 import uuid
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any
 
+import fitz  # PyMuPDF
+
 from app.config import get_settings
+from app.cv.pipeline import (
+    get_existing_completed_pid,
+    persist_pid_detections,
+    run_pid_cv_on_image,
+    upload_to_storage,
+)
 from app.db.supabase import get_supabase
 from app.graph import neo4j_client
 from app.models import Chunk, DocumentType
@@ -47,6 +57,19 @@ async def ingest_pdf(
     """
     sb = get_supabase()
 
+    if document_type == DocumentType.PID:
+        existing_pid = get_existing_completed_pid(sb, workspace_id)
+        if existing_pid:
+            from fastapi import HTTPException
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This workspace already has a P&ID diagram uploaded "
+                    f"({existing_pid.get('file_name') or 'existing P&ID'}). "
+                    "Only 1 P&ID per workspace is allowed right now — switch to or create a new workspace to upload another."
+                ),
+            )
+
     # 1. Register document
     doc_id = str(uuid.uuid4())
     sb.table("documents").insert({
@@ -59,6 +82,14 @@ async def ingest_pdf(
     }).execute()
 
     logger.info("Registered document %s (%s) for workspace %s", doc_id, file_name, workspace_id)
+
+    if document_type == DocumentType.PID:
+        return await _ingest_pid_pdf(
+            workspace_id=workspace_id,
+            doc_id=doc_id,
+            file_name=file_name,
+            file_bytes=file_bytes,
+        )
 
     try:
         # 2. Chunk
@@ -110,14 +141,175 @@ async def ingest_pdf(
         raise
 
 
-def _mark_document_complete(doc_id: str, *, error: str | None = None) -> None:
+def _process_pid_page(
+    workspace_id: str,
+    doc_id: str,
+    page_number: int,
+    image_bytes: bytes,
+) -> dict[str, Any]:
+    """Run the P&ID CV pipeline on one rendered PDF page and persist results."""
+    sb = get_supabase()
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
+            tmp.write(image_bytes)
+            tmp_path = tmp.name
+
+        cv_result = run_pid_cv_on_image(tmp_path)
+    finally:
+        if tmp_path:
+            Path(tmp_path).unlink(missing_ok=True)
+
+    page_image_url = upload_to_storage(
+        sb,
+        bucket_path=f"pids/{doc_id}/page_{page_number}.png",
+        file_bytes=image_bytes,
+        content_type="image/png",
+    )
+
+    counts = persist_pid_detections(
+        sb,
+        workspace_id=workspace_id,
+        document_id=doc_id,
+        page_number=page_number,
+        page_image_url=page_image_url,
+        detections=cv_result.detections,
+    )
+
+    return {
+        "page_number": page_number,
+        "page_image_url": page_image_url,
+        "detections": len(cv_result.detections),
+        "matched": cv_result.matched_count,
+        "ambiguous": cv_result.ambiguous_count,
+        "unmatched": cv_result.unmatched_count,
+        "detector_model": cv_result.detector_model,
+        **counts,
+    }
+
+
+async def _ingest_pid_pdf(
+    workspace_id: str,
+    doc_id: str,
+    file_name: str,
+    file_bytes: bytes,
+) -> dict[str, Any]:
+    """
+    Ingest a P&ID PDF:
+      1. Upload original PDF to Supabase Storage
+      2. Render one page at a time via PyMuPDF (capped to avoid OOM on huge CAD sheets)
+      3. Run symbol detection + EasyOCR detect + PaddleOCR rec + association per page
+      4. Persist all detections to pid_detections and matched assets to assets_registry
+      5. Mark document complete with cv_completed=True
+    """
+    sb = get_supabase()
+    settings = get_settings()
+
+    pdf_url = upload_to_storage(
+        sb,
+        bucket_path=f"pids/{doc_id}/source_{file_name}",
+        file_bytes=file_bytes,
+        content_type="application/pdf",
+    )
+
+    doc = None
+    try:
+        doc = fitz.open(stream=file_bytes, filetype="pdf")
+        total_pages = len(doc)
+        if total_pages == 0:
+            _mark_document_complete(doc_id, error="P&ID PDF contains 0 pages", is_pid=True)
+            return {"document_id": doc_id, "pages": 0, "status": "failed"}
+
+        page_images: dict[str, str] = {}
+        page_summaries: list[dict[str, Any]] = []
+        total_detections = 0
+        total_matched = 0
+        total_ambiguous = 0
+        total_unmatched = 0
+
+        for page_idx in range(total_pages):
+            page = doc[page_idx]
+            page_num = page_idx + 1
+
+            # Render at target DPI, capping maximum side length at 3600px
+            zoom = settings.PID_PDF_RENDER_DPI / 72.0
+            rect = page.rect
+            max_side = max(rect.width, rect.height) * zoom
+            if max_side > 3600:
+                zoom *= 3600.0 / max_side
+            matrix = fitz.Matrix(zoom, zoom)
+            pix = page.get_pixmap(matrix=matrix, alpha=False)
+            image_bytes = pix.tobytes("png")
+            del pix  # Release pixel buffer promptly before next page
+
+            page_res = _process_pid_page(
+                workspace_id=workspace_id,
+                doc_id=doc_id,
+                page_number=page_num,
+                image_bytes=image_bytes,
+            )
+            if page_res.get("page_image_url"):
+                page_images[str(page_num)] = page_res["page_image_url"]
+
+            total_detections += page_res["detections"]
+            total_matched += page_res["matched"]
+            total_ambiguous += page_res["ambiguous"]
+            total_unmatched += page_res["unmatched"]
+            page_summaries.append(page_res)
+
+        primary_image_url = page_images.get("1") or pdf_url or f"documents/{workspace_id}/{file_name}"
+        sb.table("documents").update({
+            "storage_path": primary_image_url,
+            "page_count": total_pages,
+            "processing_status": "completed",
+            "cv_completed": True,
+            "metadata": {
+                "pdf_storage_path": pdf_url,
+                "page_images": page_images,
+                "detector_model": page_summaries[0]["detector_model"] if page_summaries else settings.PID_DETECTOR,
+            },
+        }).eq("id", doc_id).execute()
+
+        logger.info(
+            "Ingested P&ID PDF %s (%d pages): %d detections (%d matched, %d ambiguous, %d unmatched)",
+            file_name, total_pages, total_detections, total_matched, total_ambiguous, total_unmatched,
+        )
+
+        return {
+            "document_id": doc_id,
+            "document_type": "PID",
+            "pages": total_pages,
+            "detections": total_detections,
+            "matched": total_matched,
+            "ambiguous": total_ambiguous,
+            "unmatched": total_unmatched,
+            "page_results": page_summaries,
+            "status": "completed",
+        }
+    except Exception:
+        _mark_document_complete(doc_id, error="P&ID PDF CV ingestion failed", is_pid=True)
+        raise
+    finally:
+        if doc is not None:
+            doc.close()
+
+
+def _mark_document_complete(
+    doc_id: str,
+    *,
+    error: str | None = None,
+    is_pid: bool = False,
+) -> None:
     sb = get_supabase()
     update: dict[str, Any] = {
         "processing_status": "failed" if error else "completed",
-        "embedding_completed": error is None,
     }
+    if is_pid:
+        update["cv_completed"] = error is None
+    else:
+        update["embedding_completed"] = error is None
     if error:
-        update["metadata"] = json.dumps({"error": error})
+        update["metadata"] = {"error": error}
     sb.table("documents").update(update).eq("id", doc_id).execute()
 
 

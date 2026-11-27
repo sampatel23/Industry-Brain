@@ -71,6 +71,16 @@ export async function deleteChatSession(workspaceId, sessionId) {
   });
 }
 
+async function extractError(res, fallback) {
+  try {
+    const data = await res.json();
+    if (data?.detail) return data.detail;
+  } catch {
+    // ignore non-JSON body
+  }
+  return `${fallback}: ${res.status}`;
+}
+
 // ── Ingest ───────────────────────────────────────────────────
 export async function ingestPDF(workspaceId, documentType, file) {
   const form = new FormData();
@@ -83,7 +93,7 @@ export async function ingestPDF(workspaceId, documentType, file) {
     body: form,
   });
 
-  if (!res.ok) throw new Error(`Ingest PDF failed: ${res.status}`);
+  if (!res.ok) throw new Error(await extractError(res, 'Ingest PDF failed'));
   return res.json();
 }
 
@@ -97,7 +107,7 @@ export async function ingestCSV(workspaceId, file) {
     body: form,
   });
 
-  if (!res.ok) throw new Error(`Ingest CSV failed: ${res.status}`);
+  if (!res.ok) throw new Error(await extractError(res, 'Ingest CSV failed'));
   return res.json();
 }
 
@@ -109,6 +119,10 @@ export async function syncGraph(workspaceId) {
 }
 
 // ── Detect ───────────────────────────────────────────────────
+export async function fetchLatestPID(workspaceId) {
+  return request(`/detect/pid/${workspaceId}`);
+}
+
 export async function detectPID(workspaceId, file) {
   const form = new FormData();
   form.append('workspace_id', workspaceId);
@@ -119,7 +133,7 @@ export async function detectPID(workspaceId, file) {
     body: form,
   });
 
-  if (!res.ok) throw new Error(`Detect PID failed: ${res.status}`);
+  if (!res.ok) throw new Error(await extractError(res, 'Detect PID failed'));
   return res.json();
 }
 

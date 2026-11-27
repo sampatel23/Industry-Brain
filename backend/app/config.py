@@ -36,6 +36,15 @@ class Settings(BaseSettings):
     CHUNK_HARD_LIMIT: int = 800
     EMBEDDING_BATCH_SIZE: int = 50
 
+    # --- P&ID Computer Vision ---
+    PID_DETECTOR: str = "fasterrcnn"  # "fasterrcnn" | "yolo"
+    FRCNN_CONFIDENCE: float = 0.75
+    YOLO_CONFIDENCE: float = 0.25
+    PID_PDF_RENDER_DPI: int = 200
+    ASSOCIATION_MAX_DISTANCE: float = 3.0       # normalized by symbol diagonal
+    ASSOCIATION_MIN_SCORE: float = 0.35         # minimum candidate score to accept
+    ASSOCIATION_AMBIGUITY_MARGIN: float = 0.12  # top-2 gap below this -> ambiguous
+
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 
 
