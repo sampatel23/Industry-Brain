@@ -95,38 +95,56 @@ async def retrieve_graph_context(
                 source_file=f.get("source_file"),
             ))
 
+        # Collect raw procedure & rule dicts, resolving missing source_file from Postgres
+        raw_procs = [p for p in record.get("procedures", []) if p]
+        raw_rules = [r for r in record.get("rules", []) if r]
+        missing_doc_ids = list({
+            item["document_id"]
+            for item in raw_procs + raw_rules
+            if item.get("document_id") and not item.get("source_file")
+        })
+        doc_name_map: dict[str, str] = {}
+        if missing_doc_ids:
+            sb = get_supabase()
+            doc_rows = sb.table("documents").select("id, file_name").in_("id", missing_doc_ids).execute()
+            for row in (doc_rows.data or []):
+                if row.get("file_name"):
+                    doc_name_map[row["id"]] = row["file_name"]
+
         # ── Procedures ──
-        for p in record.get("procedures", []):
-            if not p:
-                continue
+        for p in raw_procs:
+            doc_id = p.get("document_id")
+            src_file = p.get("source_file") or (doc_name_map.get(doc_id) if doc_id else None)
             ctx.procedures.append(ProcedureInfo(
                 id=p.get("id", ""),
                 summary=p.get("summary"),
-                document_id=p.get("document_id"),
+                document_id=doc_id,
                 page_number=p.get("page_number"),
+                source_file=src_file,
             ))
             # Collect pointers for chunk fetching
-            if p.get("document_id"):
+            if doc_id:
                 ctx.pointed_references.append({
-                    "document_id": p["document_id"],
+                    "document_id": doc_id,
                     "page_number": p.get("page_number"),
                     "type": "procedure",
                 })
 
         # ── Regulatory rules ──
-        for r in record.get("rules", []):
-            if not r:
-                continue
+        for r in raw_rules:
+            doc_id = r.get("document_id")
+            src_file = r.get("source_file") or (doc_name_map.get(doc_id) if doc_id else None)
             ctx.rules.append(RegulatoryRuleInfo(
                 id=r.get("id", ""),
                 clause_ref=r.get("clause_ref"),
                 summary=r.get("summary"),
-                document_id=r.get("document_id"),
+                document_id=doc_id,
                 page_number=r.get("page_number"),
+                source_file=src_file,
             ))
-            if r.get("document_id"):
+            if doc_id:
                 ctx.pointed_references.append({
-                    "document_id": r["document_id"],
+                    "document_id": doc_id,
                     "page_number": r.get("page_number"),
                     "type": "regulatory_rule",
                 })

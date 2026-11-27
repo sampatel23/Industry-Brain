@@ -60,6 +60,10 @@ class _FakeQuery:
         self._payload = payload
         return self
 
+    def delete(self):
+        self._op = "delete"
+        return self
+
     def eq(self, col, val):
         self._filters.append(("eq", col, val))
         return self
@@ -80,6 +84,10 @@ class _FakeQuery:
             items = self._payload if isinstance(self._payload, list) else [self._payload]
             rows.extend(items)
             return MagicMock(data=items)
+        if self._op == "delete":
+            removed = [r for r in rows if self._matches(r)]
+            rows[:] = [r for r in rows if not self._matches(r)]
+            return MagicMock(data=removed)
         if self._op == "update":
             matched = []
             for r in rows:
@@ -427,6 +435,238 @@ class TestPipelineAndLookup(unittest.TestCase):
         self.assertIn("This detail is not available in the uploaded files.", res.answer)
         self.assertEqual(len(res.highlights), 1)
         self.assertEqual(res.confidence, 0.0)
+
+    def test_strip_latex_math_formats_clean_unicode(self):
+        from app.rag.generator import _strip_latex_math
+
+        sample = r"High drop ($\Delta\text{P} > 4.5\text{ bar}$) and vibration ($> 500\text{ Hz}$), cost $100."
+        out = _strip_latex_math(sample)
+        self.assertEqual(out, "High drop (ΔP > 4.5 bar) and vibration (> 500 Hz), cost $100.")
+
+    def test_sha256_dedup_skips_identical_and_replaces_updated(self):
+        import fitz as _fitz
+        sb = _FakeSupabase()
+
+        def _make_pdf(text: str) -> bytes:
+            d = _fitz.open()
+            p = d.new_page()
+            p.insert_text((72, 72), text)
+            b = d.tobytes()
+            d.close()
+            return b
+
+        pdf_v1 = _make_pdf("Valve CV-23172 initial manual content page 1.")
+        pdf_v2 = _make_pdf("Valve CV-23172 updated manual content revision 2.")
+        fake_embed = MagicMock(data=[[0.1] * 8], elapsed_ms=10)
+
+        with (
+            patch("app.services.ingest_service.get_supabase", return_value=sb),
+            patch("app.services.ingest_service.llm.embed_texts", new=AsyncMock(return_value=fake_embed)),
+            patch("app.services.ingest_service.neo4j_client.run_query", new=AsyncMock()),
+        ):
+            r1 = _run_coro(ingest_service.ingest_pdf("ws-1", "OEM_PID12.pdf", pdf_v1, DocumentType.OEM))
+            self.assertEqual(r1["status"], "completed")
+            self.assertEqual(len(sb.store["document_chunks"]), 1)
+            self.assertEqual(sb.store["document_chunks"][0]["source_file"], "OEM_PID12.pdf")
+
+            # Re-uploading identical bytes must skip without duplicating chunks
+            r_dup = _run_coro(ingest_service.ingest_pdf("ws-1", "OEM_PID12_copy.pdf", pdf_v1, DocumentType.OEM))
+            self.assertEqual(r_dup["status"], "skipped_duplicate")
+            self.assertEqual(len(sb.store["document_chunks"]), 1)
+
+            # Uploading new bytes under the same filename must replace old chunks cleanly
+            r_v2 = _run_coro(ingest_service.ingest_pdf("ws-1", "OEM_PID12.pdf", pdf_v2, DocumentType.OEM))
+            self.assertEqual(r_v2["status"], "completed")
+            self.assertEqual(len(sb.store["document_chunks"]), 1)
+            self.assertIn("revision 2", sb.store["document_chunks"][0]["chunk_text"])
+
+    def test_context_builder_never_leaks_uuid_citations_and_extracts_multisource(self):
+        from app.models import GraphContext, ProcedureInfo
+        from app.rag.context_builder import build_context
+        from app.rag.generator import _extract_citations
+
+        ctx = GraphContext(
+            procedures=[
+                ProcedureInfo(
+                    id="p1",
+                    summary="Inspect trim kit.",
+                    document_id="d47531e8-b374-4c69-bfe7-8a49566eb015",
+                    page_number=3,
+                    source_file="OEM_PID12.pdf",
+                ),
+                ProcedureInfo(
+                    id="p2",
+                    summary="Missing filename node.",
+                    document_id="deadbeef-0000-0000-0000-000000000000",
+                    page_number=1,
+                    source_file=None,
+                ),
+            ]
+        )
+        rendered = build_context(ctx, [], [])
+        self.assertIn("[Source: OEM_PID12.pdf, Page 3]", rendered)
+        self.assertNotIn("d47531e8-b374-4c69-bfe7-8a49566eb015", rendered)
+        self.assertNotIn("deadbeef-0000-0000-0000-000000000000", rendered)
+
+        cites = _extract_citations(
+            "Vibration limit is 7.1 mm/s RMS [Source: SOP_PID12 (1).pdf, Page 3] [Source: OEM_PID12.pdf, Page 5]."
+        )
+        self.assertEqual(
+            {(c.source_file, c.page_number) for c in cites},
+            {("SOP_PID12 (1).pdf", 3), ("OEM_PID12.pdf", 5)},
+        )
+        for c in cites:
+            self.assertIn("7.1 mm/s RMS", c.claim)
+
+    def test_vector_retriever_diversifies_across_documents(self):
+        from app.models import VectorChunk
+        from app.rag.vector_retriever import _diversify_and_dedup_chunks
+
+        chunks = [
+            VectorChunk(id=f"oem-{i}", document_id="doc-oem", chunk_text=f"OEM chunk {i}", page_number=i, document_type="OEM", source_file="OEM.pdf", similarity=0.95 - i * 0.01)
+            for i in range(6)
+        ] + [
+            VectorChunk(id="sop-1", document_id="doc-sop", chunk_text="SOP safety step", page_number=1, document_type="SOP", source_file="SOP.pdf", similarity=0.84),
+            VectorChunk(id="act-1", document_id="doc-act", chunk_text="Factories Act Sec 21", page_number=1, document_type="FACTORIES_ACT", source_file="Factories_Act.pdf", similarity=0.82),
+        ]
+        selected = _diversify_and_dedup_chunks(chunks, limit=6, max_per_document=3)
+        sources = {c.source_file for c in selected}
+        self.assertEqual(sources, {"OEM.pdf", "SOP.pdf", "Factories_Act.pdf"})
+
+    def test_global_factories_act_shared_across_workspaces_and_reused(self):
+        import fitz as _fitz
+        from app.routers import workspace as workspace_router
+
+        sb = _FakeSupabase()
+        d = _fitz.open()
+        p = d.new_page()
+        p.insert_text((72, 72), "The Factories Act, 1948 Section 21 and Section 22 safety rules.")
+        act_pdf = d.tobytes()
+        d.close()
+
+        embed_mock = AsyncMock(return_value=MagicMock(data=[[0.1] * 8], elapsed_ms=12))
+
+        with (
+            patch("app.services.ingest_service.get_supabase", return_value=sb),
+            patch("app.services.ingest_service.llm.embed_texts", new=embed_mock),
+        ):
+            r1 = _run_coro(
+                ingest_service.ingest_pdf("ws-1", "Factories_Act_1948.pdf", act_pdf, DocumentType.FACTORIES_ACT)
+            )
+            self.assertEqual(r1["status"], "completed")
+            self.assertTrue(r1["is_global"])
+            self.assertEqual(embed_mock.call_count, 1)
+            self.assertIsNone(sb.store["documents"][0]["workspace_id"])
+            self.assertTrue(sb.store["documents"][0]["is_global"])
+
+            # Uploading the same PDF in a brand-new workspace ws-2 must reuse without re-embedding
+            r2 = _run_coro(
+                ingest_service.ingest_pdf("ws-2", "Factories_Act_1948.pdf", act_pdf, DocumentType.FACTORIES_ACT)
+            )
+            self.assertEqual(r2["status"], "reused_global")
+            self.assertEqual(embed_mock.call_count, 1)
+
+        # Workspace ws-2 document listing sees the shared global Factories Act
+        with patch("app.routers.workspace.get_supabase", return_value=sb):
+            listed = _run_coro(workspace_router.list_documents("ws-2"))
+        self.assertEqual(listed["count"], 1)
+        self.assertEqual(listed["documents"][0]["file_name"], "Factories_Act_1948.pdf")
+        self.assertTrue(listed["documents"][0]["is_global"])
+
+    def test_fault_events_injected_into_verifier_chunks_and_combined_nav_query(self):
+        from app.models import (
+            FaultEvent,
+            GeneratedAnswer,
+            GraphContext,
+            HighlightCoordinates,
+            Intent,
+            QueryEntities,
+            VerifiedAnswer,
+        )
+
+        entities = QueryEntities(
+            asset_tags=["CV-71803"],
+            intents=[Intent.NAVIGATION, Intent.FAULT_DIAGNOSIS],
+            has_safety_keywords=False,
+        )
+        graph_ctx = GraphContext(
+            faults=[
+                FaultEvent(
+                    id="fault-1",
+                    event_date="2026-01-10",
+                    description="Actuator hunting on CV-71803",
+                    resolution="Recalibrated positioner",
+                    maintenance_log_id="fault-1",
+                    document_id="doc-csv",
+                    source_file="maintenance_logs.csv",
+                )
+            ],
+            highlights=[
+                HighlightCoordinates(
+                    document_id="doc-pid",
+                    asset_tag="CV-71803",
+                    bbox_x=0.2, bbox_y=0.3, bbox_width=0.05, bbox_height=0.05,
+                    page_number=1, image_width=1000, image_height=800,
+                    page_image_url="https://cdn/pid.jpg",
+                )
+            ],
+        )
+        sb = _FakeSupabase()
+        gen_mock = AsyncMock(return_value=GeneratedAnswer(answer_text="CV-71803 had actuator hunting.", citations=[]))
+        ver_mock = AsyncMock(
+            return_value=VerifiedAnswer(
+                answer_text="CV-71803 had actuator hunting.",
+                verified_citations=[],
+                flagged_claims=[],
+                confidence_score=1.0,
+            )
+        )
+
+        async def _fake_gather(*aws, **_kwargs):
+            return [await a for a in aws]
+
+        with (
+            patch("app.rag.orchestrator.asyncio.gather", side_effect=_fake_gather),
+            patch("app.rag.entity_extractor.extract_query_entities", new=AsyncMock(return_value=entities)),
+            patch("app.rag.graph_retriever.retrieve_graph_context", new=AsyncMock(return_value=graph_ctx)),
+            patch("app.rag.vector_retriever.retrieve_vector_context", new=AsyncMock(return_value=[])),
+            patch("app.rag.vector_retriever.fetch_chunks_by_reference", new=AsyncMock(return_value=[])),
+            patch("app.rag.generator.generate_answer", new=gen_mock),
+            patch("app.rag.verifier.verify_citations", new=ver_mock),
+            patch("app.rag.orchestrator.get_supabase", return_value=sb),
+        ):
+            res = _run_coro(
+                orchestrator.process_query("ws-1", "can you locate CV-71803 and tell me if it has any past issue")
+            )
+
+        self.assertEqual(res.answer, "CV-71803 had actuator hunting.")
+        self.assertEqual(len(res.highlights), 1)
+        gen_mock.assert_called_once()
+        passed_chunks = ver_mock.call_args.args[1]
+        self.assertEqual(len(passed_chunks), 1)
+        self.assertEqual(passed_chunks[0].document_type, "MAINTENANCE")
+        self.assertEqual(passed_chunks[0].source_file, "maintenance_logs.csv")
+
+    def test_normalize_markdown_tables_splits_collapsed_single_line_table(self):
+        from app.rag.generator import _normalize_markdown_tables
+
+        collapsed = (
+            "History:\n"
+            "| Date | Description | Resolution | | :--- | :--- | :--- | "
+            "| 2024-03-14 | Cavitation | Replaced trim | | 2024-11-27 | Hunting | Calibrated |"
+        )
+        normalized = _normalize_markdown_tables(collapsed)
+        expected = (
+            "History:\n\n"
+            "| Date | Description | Resolution |\n"
+            "| :--- | :--- | :--- |\n"
+            "| 2024-03-14 | Cavitation | Replaced trim |\n"
+            "| 2024-11-27 | Hunting | Calibrated |"
+        )
+        self.assertEqual(normalized, expected)
+
+        already_multiline = "| A | B |\n| :--- | :--- |\n| 1 | 2 |"
+        self.assertEqual(_normalize_markdown_tables(already_multiline), already_multiline)
 
 
 if __name__ == "__main__":

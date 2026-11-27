@@ -50,10 +50,10 @@ class VectorChunk:
     id: str
     document_id: str
     chunk_text: str
-    page_number: int | None
-    document_type: str | None
-    source_file: str | None
-    similarity: float
+    page_number: int | None = None
+    document_type: str | None = None
+    source_file: str | None = None
+    similarity: float = 1.0
 
 
 @dataclass
@@ -75,6 +75,7 @@ class ProcedureInfo:
     summary: str | None
     document_id: str | None
     page_number: int | None
+    source_file: str | None = None
 
 
 @dataclass
@@ -85,6 +86,7 @@ class RegulatoryRuleInfo:
     summary: str | None
     document_id: str | None
     page_number: int | None
+    source_file: str | None = None
 
 
 @dataclass

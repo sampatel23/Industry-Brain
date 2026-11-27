@@ -108,16 +108,18 @@ async def process_query(
             document_id=fault.document_id or "",
             chunk_text=chunk_text,
             page_number=1,
-            source_file=fault.source_file or "unknown_csv",
+            document_type="MAINTENANCE",
+            source_file=fault.source_file or "maintenance_logs.csv",
+            similarity=1.0,
         ))
 
     context = context_builder.build_context(graph_ctx, vector_chunks, graph_pointed_chunks)
 
-    # ── Step 4.5: Short-circuit for NAVIGATION with known coordinates ──
-    # If the user just wants to locate an asset and we have its bounding box,
-    # skip the LLM entirely — coordinates are deterministic, not generated.
+    # ── Step 4.5: Short-circuit for pure NAVIGATION with known coordinates ──
+    # Only short-circuit when the user is solely asking to locate an asset;
+    # combined queries (e.g. locate + fault history/maintenance) continue to RAG.
     if (
-        Intent.NAVIGATION in entities.intents
+        entities.intents == [Intent.NAVIGATION]
         and graph_ctx.highlights
         and entities.asset_tags
     ):

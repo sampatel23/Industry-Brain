@@ -61,15 +61,27 @@ async def get_analytics_summary(workspace_id: str):
             if tag:
                 asset_counts[tag] = asset_counts.get(tag, 0) + 1
 
-    # ── Document stats ──
-    docs = (
+    # ── Document stats (workspace + shared global regulatory acts) ──
+    ws_docs = (
         sb.table("documents")
-        .select("document_type")
+        .select("id, document_type")
         .eq("workspace_id", workspace_id)
         .execute()
-    )
+    ).data or []
+    global_docs = (
+        sb.table("documents")
+        .select("id, document_type")
+        .eq("document_type", "FACTORIES_ACT")
+        .eq("processing_status", "completed")
+        .execute()
+    ).data or []
+
     doc_types = {}
-    for d in (docs.data or []):
+    seen_doc_ids = set()
+    for d in ws_docs + global_docs:
+        if d["id"] in seen_doc_ids:
+            continue
+        seen_doc_ids.add(d["id"])
         dt = d.get("document_type", "Unknown")
         doc_types[dt] = doc_types.get(dt, 0) + 1
 

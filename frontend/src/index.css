@@ -146,6 +146,7 @@
 .prose-dark h1 { font-size: 1.25em; }
 .prose-dark h2 { font-size: 1.15em; }
 .prose-dark h3 { font-size: 1.05em; border-bottom: 1px solid var(--color-border); padding-bottom: 0.3em; }
+.prose-dark h4 { font-size: 0.98em; color: var(--color-accent-cyan); margin-top: 0.85em; margin-bottom: 0.35em; }
 
 .prose-dark p {
   margin-bottom: 0.75em;

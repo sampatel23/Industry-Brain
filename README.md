@@ -80,13 +80,6 @@ Track workspace intelligence metrics:
 - Intent breakdown (fault diagnosis / maintenance / SOP lookup / navigation)
 - Top queried assets ranking
 
-### 🕸️ Knowledge Graph Explorer
-Interactive force-directed graph showing:
-- All detected assets as nodes, color-coded by symbol class
-- Relationships as labeled edges (SAME_PID / LOCATED_ON / MAINTAINS / GOVERNED_BY)
-- Smart filtering: hide untagged assets, filter by document, toggle symbol classes
-- Click any node to see type, confidence, and connections
-
 ### 📁 Document Management
 - Upload PDFs and CSVs per workspace
 - Track processing status through 4 pipeline stages: OCR → Embedding → Graph → CV
@@ -101,7 +94,6 @@ graph TB
     subgraph Frontend["Frontend (React + Vite)"]
         UI[Chat UI]
         DV[Diagram Viewer]
-        GE[Graph Explorer]
         AN[Analytics]
     end
 
@@ -111,7 +103,6 @@ graph TB
         DR[Detect Router]
         WR[Workspace Router]
         AR[Analytics Router]
-        GR[Graph Router]
     end
 
     subgraph RAG["RAG Pipeline"]
@@ -147,8 +138,6 @@ graph TB
     CV --> OCR
     OCR --> ASSOC
     AN --> SB
-    GR --> N4J
-    GR --> SB
     DV --> SS
 ```
 
@@ -448,12 +437,6 @@ All endpoints are prefixed with `/api/` via the Vite proxy in development.
 | `GET` | `/analytics/{workspace_id}/summary` | Aggregated stats: queries, confidence, latency, intent breakdown, top assets |
 | `GET` | `/analytics/{workspace_id}/recent` | Last 20 queries with full metadata |
 
-### Graph
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| `GET` | `/graph/{workspace_id}/nodes` | All graph nodes (assets) with metadata and document map |
-
 ---
 
 ## 🎯 P&ID CV & OCR Pipeline
@@ -525,9 +508,8 @@ industry-brain/
 │       │   ├── workspace.py      # Workspace, sessions, documents CRUD
 │       │   ├── ingest.py         # PDF/CSV ingestion trigger
 │       │   ├── query.py          # RAG query endpoint
-│       │   ├── detect.py         # YOLO detection endpoint
-│       │   ├── analytics.py      # Dashboard stats endpoints
-│       │   └── graph.py          # Knowledge graph data endpoints
+│       │   ├── detect.py         # P&ID detection endpoint
+│       │   └── analytics.py      # Dashboard stats endpoints
 │       ├── rag/
 │       │   ├── orchestrator.py   # 9-step query pipeline
 │       │   ├── entity_extractor.py  # Asset tag + intent extraction
@@ -584,7 +566,6 @@ industry-brain/
 │           ├── DocumentsPage.jsx # Document upload + management
 │           ├── DetectPage.jsx    # P&ID symbol detection tool
 │           ├── AnalyticsPage.jsx # Workspace intelligence dashboard
-│           ├── GraphPage.jsx     # Interactive knowledge graph explorer
 │           └── SettingsPage.jsx  # Workspace settings
 │
 ├── database/

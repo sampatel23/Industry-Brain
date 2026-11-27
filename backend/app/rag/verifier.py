@@ -44,12 +44,12 @@ async def verify_citations(
     verified: list[Citation] = []
     flagged: list[FlaggedClaim] = []
 
-    # Build lookup: (source_file_lower, page_number) -> chunk
-    chunk_lookup: dict[tuple[str, int | None], VectorChunk] = {}
+    # Build lookup: (source_file_lower, page_number) -> list of matching chunks
+    # A single PDF page can have multiple chunks (e.g. idx2 + idx3 on Page 3).
+    chunk_lookup: dict[tuple[str, int | None], list[VectorChunk]] = {}
     for chunk in retrieved_chunks:
         key = ((chunk.source_file or "").lower(), chunk.page_number)
-        if key not in chunk_lookup:
-            chunk_lookup[key] = chunk
+        chunk_lookup.setdefault(key, []).append(chunk)
 
     # Also index by source_file only (for cases where page number doesn't match exactly)
     source_only_lookup: dict[str, list[VectorChunk]] = {}
@@ -66,24 +66,21 @@ async def verify_citations(
                 break
 
         source_key = (cite_source.lower(), citation.page_number)
-        matched_chunk = chunk_lookup.get(source_key)
+        candidate_chunks = list(chunk_lookup.get(source_key, []))
 
         # Fallback 1: try matching by source file only (ignore page)
-        if matched_chunk is None:
-            candidates = source_only_lookup.get(cite_source.lower(), [])
-            if candidates:
-                matched_chunk = candidates[0]
+        if not candidate_chunks:
+            candidate_chunks = list(source_only_lookup.get(cite_source.lower(), []))
 
         # Fallback 2: fuzzy match — check if citation filename is contained in any chunk's source_file
-        if matched_chunk is None:
+        if not candidate_chunks:
             cite_lower = cite_source.lower()
             for chunk in retrieved_chunks:
                 chunk_src = (chunk.source_file or "").lower()
-                if cite_lower in chunk_src or chunk_src in cite_lower:
-                    matched_chunk = chunk
-                    break
+                if cite_lower and chunk_src and (cite_lower in chunk_src or chunk_src in cite_lower):
+                    candidate_chunks.append(chunk)
 
-        if matched_chunk is None:
+        if not candidate_chunks:
             # Source not found in retrieved context at all
             flagged.append(FlaggedClaim(
                 claim=citation.claim,
@@ -93,15 +90,25 @@ async def verify_citations(
             ))
             continue
 
-        # Check embedding similarity between claim and cited chunk
-        similarity = await _compute_similarity(citation.claim, matched_chunk.chunk_text)
+        # Strip citation tags from claim text before semantic comparison
+        clean_claim = re.sub(r"\[[^\]]*Source:[^\]]*\]", "", citation.claim, flags=re.IGNORECASE).strip()
+        claim_for_sim = clean_claim or citation.claim
 
-        if similarity < settings.VERIFICATION_SIMILARITY_THRESHOLD:
+        # Check embedding similarity against all matching chunks on that page/source (take best)
+        best_chunk = candidate_chunks[0]
+        best_similarity = -1.0
+        for cand in candidate_chunks[:4]:
+            sim = await _compute_similarity(claim_for_sim, cand.chunk_text)
+            if sim > best_similarity:
+                best_similarity = sim
+                best_chunk = cand
+
+        if best_similarity < settings.VERIFICATION_SIMILARITY_THRESHOLD:
             flagged.append(FlaggedClaim(
                 claim=citation.claim,
                 cited_source=citation.source_file,
                 cited_page=citation.page_number,
-                reason=f"low_similarity ({similarity:.2f} < {settings.VERIFICATION_SIMILARITY_THRESHOLD})",
+                reason=f"low_similarity ({best_similarity:.2f} < {settings.VERIFICATION_SIMILARITY_THRESHOLD})",
             ))
             continue
 
@@ -110,8 +117,8 @@ async def verify_citations(
             source_file=citation.source_file,
             page_number=citation.page_number,
             claim=citation.claim,
-            chunk_id=matched_chunk.id,
-            document_id=matched_chunk.document_id,
+            chunk_id=best_chunk.id,
+            document_id=best_chunk.document_id,
         ))
 
     # We no longer inject [unverified source] into the text.

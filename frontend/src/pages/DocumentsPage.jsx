@@ -51,8 +51,16 @@ export default function DocumentsPage() {
     setError('');
     setSuccess('');
     try {
-      await ingestPDF(workspaceId, selectedType, file);
-      setSuccess(`${file.name} ingested successfully!`);
+      const res = await ingestPDF(workspaceId, selectedType, file);
+      if (res?.status === 'reused_global') {
+        setSuccess(`${file.name} matches the shared global Factories Act already stored in the system — enabled instantly for all workspaces.`);
+      } else if (res?.status === 'skipped_duplicate') {
+        setSuccess(`${file.name} is already ingested in this workspace (identical content) — skipped duplicate indexing.`);
+      } else if (res?.is_global) {
+        setSuccess(`${file.name} ingested globally and automatically shared across all workspaces!`);
+      } else {
+        setSuccess(`${file.name} ingested successfully!`);
+      }
       fetchDocs();
     } catch (err) {
       setError(err.message);
@@ -67,8 +75,12 @@ export default function DocumentsPage() {
     setError('');
     setSuccess('');
     try {
-      await ingestCSV(workspaceId, file);
-      setSuccess(`${file.name} ingested successfully!`);
+      const res = await ingestCSV(workspaceId, file);
+      if (res?.status === 'skipped_duplicate') {
+        setSuccess(`${file.name} is already ingested in this workspace (identical content) — skipped duplicate indexing.`);
+      } else {
+        setSuccess(`${file.name} ingested successfully!`);
+      }
       fetchDocs();
     } catch (err) {
       setError(err.message);
@@ -144,11 +156,18 @@ export default function DocumentsPage() {
                           : 'bg-bg-card text-text-secondary border border-border hover:border-border-light'
                       }`}
                   >
-                    {disabledPid ? 'PID (1/1)' : t}
+                    {disabledPid ? 'PID (1/1)' : t === 'FACTORIES_ACT' ? 'FACTORIES_ACT (Global)' : t}
                   </button>
                 );
               })}
             </div>
+            {selectedType === 'FACTORIES_ACT' && (
+              <p className="text-xs text-accent-cyan mb-2">
+                {documents.some((d) => d.document_type === 'FACTORIES_ACT' && d.processing_status === 'completed')
+                  ? 'A shared Factories Act is already stored globally for all workspaces — no re-upload needed unless adding a new edition.'
+                  : 'Uploaded once globally and automatically shared across all plant workspaces.'}
+              </p>
+            )}
             <div className="mt-auto">
               <FileUpload
                 accept=".pdf"
@@ -202,9 +221,16 @@ export default function DocumentsPage() {
                       {doc.file_name}
                     </td>
                     <td className="px-4 py-3">
-                      <span className="px-2 py-0.5 rounded text-[10px] font-medium uppercase bg-accent-purple/15 text-accent-purple">
-                        {doc.document_type}
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="px-2 py-0.5 rounded text-[10px] font-medium uppercase bg-accent-purple/15 text-accent-purple">
+                          {doc.document_type}
+                        </span>
+                        {doc.is_global && (
+                          <span className="px-1.5 py-0.5 rounded text-[9px] font-medium uppercase bg-accent-cyan/15 text-accent-cyan">
+                            Global
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-4 py-3"><StatusChip status={doc.processing_status} /></td>
                     <td className="px-4 py-3 text-text-secondary">{doc.page_count || '—'}</td>

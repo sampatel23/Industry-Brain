@@ -11,6 +11,7 @@ Three public entry points:
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import logging
@@ -39,6 +40,205 @@ from app.rag.prompts import GRAPH_EXTRACTION_PROMPT
 logger = logging.getLogger(__name__)
 
 
+# ── Deduplication & Cleanup Helpers ──────────────────────────────
+
+def _compute_sha256(file_bytes: bytes) -> str:
+    """Compute SHA-256 hex digest of raw uploaded file bytes."""
+    return hashlib.sha256(file_bytes).hexdigest()
+
+
+def _sanitize_source_file(file_name: str, fallback_id: str) -> str:
+    """Guarantee a non-empty basename for chunk and graph source_file metadata."""
+    cleaned = Path((file_name or "").strip()).name.strip()
+    return cleaned or f"document_{fallback_id}"
+
+
+def _parse_doc_metadata(raw_meta: Any) -> dict[str, Any]:
+    if isinstance(raw_meta, dict):
+        return dict(raw_meta)
+    if isinstance(raw_meta, str):
+        try:
+            parsed = json.loads(raw_meta)
+            return dict(parsed) if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+async def _delete_document_artifacts(sb: Any, workspace_id: str, doc_id: str) -> None:
+    """Cleanly delete Postgres rows and Neo4j graph nodes for a replaced/stale document."""
+    try:
+        await neo4j_client.run_query(
+            """
+            MATCH (n {workspace_id: $workspace_id, document_id: $doc_id})
+            DETACH DELETE n
+            """,
+            {"workspace_id": workspace_id, "doc_id": doc_id},
+        )
+    except Exception as e:
+        logger.warning("Neo4j cleanup skipped/failed for document %s: %s", doc_id, e)
+
+    for table_name in ("document_chunks", "maintenance_logs", "assets_registry", "pid_detections"):
+        try:
+            sb.table(table_name).delete().eq("document_id", doc_id).execute()
+        except Exception as e:
+            if not any(c in str(e) for c in ("PGRST205", "42P01", "does not exist")):
+                logger.warning("Cleanup on %s failed for %s: %s", table_name, doc_id, e)
+
+    sb.table("documents").delete().eq("id", doc_id).execute()
+
+
+async def _handle_duplicate_upload(
+    sb: Any,
+    *,
+    workspace_id: str,
+    file_name: str,
+    document_type: str,
+    content_hash: str,
+    replace_existing: bool = False,
+) -> dict[str, Any] | None:
+    """
+    Enforce per-tenant SHA-256 content-hash deduplication.
+
+    - If an identical content_hash already completed in this workspace:
+      skip duplicate indexing (or replace if replace_existing=True).
+    - If a document with the same (file_name, document_type) exists with a
+      different hash or failed status, delete its old chunks/graph nodes first.
+    """
+    res = (
+        sb.table("documents")
+        .select("*")
+        .eq("workspace_id", workspace_id)
+        .execute()
+    )
+    existing_docs = res.data or []
+
+    for doc in existing_docs:
+        meta = _parse_doc_metadata(doc.get("metadata"))
+        doc_hash = doc.get("content_hash") or meta.get("content_hash")
+        status = doc.get("processing_status")
+
+        if doc_hash and doc_hash == content_hash:
+            if status == "completed" and not replace_existing:
+                logger.info(
+                    "Skipping duplicate upload %s (hash=%s) — already indexed as %s in workspace %s",
+                    file_name, content_hash[:12], doc["id"], workspace_id,
+                )
+                return {
+                    "document_id": doc["id"],
+                    "file_name": doc.get("file_name") or file_name,
+                    "status": "skipped_duplicate",
+                    "duplicate": True,
+                    "content_hash": content_hash,
+                    "chunks": 0,
+                }
+            await _delete_document_artifacts(sb, workspace_id, doc["id"])
+            continue
+
+        if doc.get("file_name") == file_name and doc.get("document_type") == document_type:
+            logger.info(
+                "Replacing existing document %s (%s) in workspace %s",
+                doc["id"], file_name, workspace_id,
+            )
+            await _delete_document_artifacts(sb, workspace_id, doc["id"])
+
+    return None
+
+
+def _insert_document_row(sb: Any, row: dict[str, Any]) -> None:
+    """
+    Insert into documents, falling back cleanly if optional migration columns
+    (content_hash, is_global) or nullable workspace_id aren't migrated yet.
+    """
+    candidate = dict(row)
+    for _attempt in range(3):
+        try:
+            sb.table("documents").insert(candidate).execute()
+            return
+        except Exception as e:
+            msg = str(e)
+            if any(c in msg for c in ("PGRST204", "42703", "content_hash", "is_global")):
+                if "content_hash" in candidate and "content_hash" in msg:
+                    candidate.pop("content_hash", None)
+                elif "is_global" in candidate and "is_global" in msg:
+                    candidate.pop("is_global", None)
+                else:
+                    candidate.pop("content_hash", None)
+                    candidate.pop("is_global", None)
+                continue
+            if "23502" in msg or "null value in column" in msg:
+                # workspace_id NOT NULL constraint when migration_global_regulatory.sql isn't run yet
+                if candidate.get("workspace_id") is None and candidate.get("_fallback_workspace_id"):
+                    candidate["workspace_id"] = candidate.pop("_fallback_workspace_id")
+                    continue
+            raise
+    sb.table("documents").insert(candidate).execute()
+
+
+def _insert_chunk_batch(sb: Any, rows: list[dict[str, Any]], fallback_workspace_id: str | None) -> None:
+    """Insert chunk rows, handling pre-migration schemas without is_global or nullable workspace_id."""
+    try:
+        sb.table("document_chunks").insert(rows).execute()
+    except Exception as e:
+        msg = str(e)
+        if any(c in msg for c in ("PGRST204", "42703", "is_global", "23502", "null value in column")):
+            cleaned = []
+            for r in rows:
+                item = {k: v for k, v in r.items() if k != "is_global"}
+                if item.get("workspace_id") is None and fallback_workspace_id:
+                    item["workspace_id"] = fallback_workspace_id
+                cleaned.append(item)
+            sb.table("document_chunks").insert(cleaned).execute()
+        else:
+            raise
+
+
+async def _handle_global_regulatory_upload(
+    sb: Any,
+    *,
+    workspace_id: str,
+    file_name: str,
+    content_hash: str,
+    replace_existing: bool = False,
+) -> dict[str, Any] | None:
+    """
+    Check across ALL workspaces whether an identical FACTORIES_ACT PDF is already
+    ingested globally. Reuses it without re-chunking or re-embedding 60+ pages.
+    """
+    res = (
+        sb.table("documents")
+        .select("*")
+        .eq("document_type", "FACTORIES_ACT")
+        .execute()
+    )
+    existing_docs = res.data or []
+
+    for doc in existing_docs:
+        meta = _parse_doc_metadata(doc.get("metadata"))
+        doc_hash = doc.get("content_hash") or meta.get("content_hash")
+        status = doc.get("processing_status")
+
+        if doc_hash and doc_hash == content_hash and status == "completed" and not replace_existing:
+            logger.info(
+                "Reusing existing global FACTORIES_ACT %s (%s, hash=%s) for workspace %s",
+                doc["id"], doc.get("file_name"), content_hash[:12], workspace_id,
+            )
+            return {
+                "document_id": doc["id"],
+                "file_name": doc.get("file_name") or file_name,
+                "status": "reused_global",
+                "shared": True,
+                "is_global": True,
+                "content_hash": content_hash,
+                "chunks": 0,
+            }
+
+        if status == "failed" or (replace_existing and doc.get("file_name") == file_name):
+            await _delete_document_artifacts(sb, doc.get("workspace_id") or workspace_id, doc["id"])
+
+    return None
+
+
 # ── PDF Ingestion ────────────────────────────────────────────────
 
 async def ingest_pdf(
@@ -46,16 +246,22 @@ async def ingest_pdf(
     file_name: str,
     file_bytes: bytes,
     document_type: DocumentType,
+    *,
+    replace_existing: bool = False,
 ) -> dict[str, Any]:
     """
-    Full PDF ingestion pipeline:
-    1. Register document in `documents` table
-    2. Chunk the PDF (paragraph-aware)
-    3. Embed all chunks
-    4. Bulk-insert into `document_chunks`
-    5. Mark document as complete
+    Full PDF ingestion pipeline with per-tenant SHA-256 deduplication and
+    global sharing for FACTORIES_ACT government acts:
+    1. If FACTORIES_ACT matches an already-ingested global copy, reuse it instantly
+    2. Otherwise deduplicate against workspace documents (skip identical or replace stale)
+    3. Register document in `documents` table with `content_hash`
+    4. Chunk the PDF (paragraph-aware) and enforce non-null `source_file`
+    5. Embed all chunks and bulk-insert into `document_chunks`
+    6. Mark document as complete
     """
     sb = get_supabase()
+    content_hash = _compute_sha256(file_bytes)
+    is_global_doc = document_type == DocumentType.FACTORIES_ACT
 
     if document_type == DocumentType.PID:
         existing_pid = get_existing_completed_pid(sb, workspace_id)
@@ -70,31 +276,65 @@ async def ingest_pdf(
                 ),
             )
 
-    # 1. Register document
-    doc_id = str(uuid.uuid4())
-    sb.table("documents").insert({
-        "id": doc_id,
-        "workspace_id": workspace_id,
-        "file_name": file_name,
-        "document_type": document_type.value,
-        "storage_path": f"documents/{workspace_id}/{file_name}",
-        "processing_status": "processing",
-    }).execute()
+    if is_global_doc:
+        global_reuse = await _handle_global_regulatory_upload(
+            sb,
+            workspace_id=workspace_id,
+            file_name=file_name,
+            content_hash=content_hash,
+            replace_existing=replace_existing,
+        )
+        if global_reuse is not None:
+            return global_reuse
+    else:
+        dup_result = await _handle_duplicate_upload(
+            sb,
+            workspace_id=workspace_id,
+            file_name=file_name,
+            document_type=document_type.value,
+            content_hash=content_hash,
+            replace_existing=replace_existing,
+        )
+        if dup_result is not None:
+            return dup_result
 
-    logger.info("Registered document %s (%s) for workspace %s", doc_id, file_name, workspace_id)
+    # 1. Register document (global FACTORIES_ACT uses workspace_id=None when migrated)
+    doc_id = str(uuid.uuid4())
+    clean_file_name = _sanitize_source_file(file_name, doc_id)
+    storage_scope = "global" if is_global_doc else workspace_id
+    doc_row: dict[str, Any] = {
+        "id": doc_id,
+        "workspace_id": None if is_global_doc else workspace_id,
+        "file_name": clean_file_name,
+        "document_type": document_type.value,
+        "storage_path": f"documents/{storage_scope}/{clean_file_name}",
+        "processing_status": "processing",
+        "content_hash": content_hash,
+        "is_global": is_global_doc,
+        "metadata": {"content_hash": content_hash, "is_global": is_global_doc},
+    }
+    if is_global_doc:
+        doc_row["_fallback_workspace_id"] = workspace_id
+    _insert_document_row(sb, doc_row)
+
+    logger.info(
+        "Registered document %s (%s, hash=%s, global=%s) for workspace %s",
+        doc_id, clean_file_name, content_hash[:12], is_global_doc, workspace_id,
+    )
 
     if document_type == DocumentType.PID:
         return await _ingest_pid_pdf(
             workspace_id=workspace_id,
             doc_id=doc_id,
-            file_name=file_name,
+            file_name=clean_file_name,
             file_bytes=file_bytes,
+            content_hash=content_hash,
         )
 
     try:
         # 2. Chunk
-        chunks = chunk_pdf(file_bytes, file_name)
-        logger.info("Chunked %s into %d chunks", file_name, len(chunks))
+        chunks = chunk_pdf(file_bytes, clean_file_name)
+        logger.info("Chunked %s into %d chunks", clean_file_name, len(chunks))
 
         if not chunks:
             _mark_document_complete(doc_id, error="No text extracted from PDF")
@@ -105,32 +345,37 @@ async def ingest_pdf(
         embed_result = await llm.embed_texts(texts)
         embeddings: list[list[float]] = embed_result.data
 
-        # 4. Bulk insert chunks
+        # 4. Bulk insert chunks (strictly enforce non-null source_file)
+        chunk_ws_id = None if is_global_doc else workspace_id
         rows = [
             {
                 "id": str(uuid.uuid4()),
-                "workspace_id": workspace_id,
+                "workspace_id": chunk_ws_id,
                 "document_id": doc_id,
                 "chunk_text": chunk.text,
                 "embedding": embedding,
                 "page_number": chunk.page_number,
                 "document_type": document_type.value,
-                "source_file": chunk.source_file,
+                "source_file": _sanitize_source_file(chunk.source_file or clean_file_name, doc_id),
                 "chunk_index": chunk.chunk_index,
+                "is_global": is_global_doc,
             }
             for chunk, embedding in zip(chunks, embeddings)
         ]
 
         # Supabase batch insert (insert in batches of 100 to avoid payload limits)
         for i in range(0, len(rows), 100):
-            sb.table("document_chunks").insert(rows[i : i + 100]).execute()
+            _insert_chunk_batch(sb, rows[i : i + 100], fallback_workspace_id=workspace_id)
 
         # 5. Mark complete
         _mark_document_complete(doc_id)
-        logger.info("Ingested %s: %d chunks, embeddings in %d ms", file_name, len(chunks), embed_result.elapsed_ms)
+        logger.info("Ingested %s: %d chunks, embeddings in %d ms", clean_file_name, len(chunks), embed_result.elapsed_ms)
 
         return {
             "document_id": doc_id,
+            "file_name": clean_file_name,
+            "content_hash": content_hash,
+            "is_global": is_global_doc,
             "chunks": len(chunks),
             "embedding_time_ms": embed_result.elapsed_ms,
             "status": "completed",
@@ -193,6 +438,7 @@ async def _ingest_pid_pdf(
     doc_id: str,
     file_name: str,
     file_bytes: bytes,
+    content_hash: str | None = None,
 ) -> dict[str, Any]:
     """
     Ingest a P&ID PDF:
@@ -264,6 +510,7 @@ async def _ingest_pid_pdf(
             "processing_status": "completed",
             "cv_completed": True,
             "metadata": {
+                "content_hash": content_hash,
                 "pdf_storage_path": pdf_url,
                 "page_images": page_images,
                 "detector_model": page_summaries[0]["detector_model"] if page_summaries else settings.PID_DETECTOR,
@@ -319,25 +566,42 @@ async def ingest_csv(
     workspace_id: str,
     file_name: str,
     file_bytes: bytes,
+    *,
+    replace_existing: bool = False,
 ) -> dict[str, Any]:
     """
-    Parse a maintenance CSV and insert rows into maintenance_logs.
+    Parse a maintenance CSV and insert rows into maintenance_logs, with SHA-256 deduplication.
 
     Expected columns (flexible matching):
       asset_tag | event_date | description | resolution
     """
     sb = get_supabase()
+    content_hash = _compute_sha256(file_bytes)
+
+    dup_result = await _handle_duplicate_upload(
+        sb,
+        workspace_id=workspace_id,
+        file_name=file_name,
+        document_type="MAINTENANCE",
+        content_hash=content_hash,
+        replace_existing=replace_existing,
+    )
+    if dup_result is not None:
+        return dup_result
 
     # Register document
     doc_id = str(uuid.uuid4())
-    sb.table("documents").insert({
+    clean_file_name = _sanitize_source_file(file_name, doc_id)
+    _insert_document_row(sb, {
         "id": doc_id,
         "workspace_id": workspace_id,
-        "file_name": file_name,
+        "file_name": clean_file_name,
         "document_type": "MAINTENANCE",
-        "storage_path": f"documents/{workspace_id}/{file_name}",
+        "storage_path": f"documents/{workspace_id}/{clean_file_name}",
         "processing_status": "processing",
-    }).execute()
+        "content_hash": content_hash,
+        "metadata": {"content_hash": content_hash},
+    })
 
     try:
         text = file_bytes.decode("utf-8-sig")  # Handle BOM
@@ -507,15 +771,44 @@ async def sync_to_graph(workspace_id: str) -> dict[str, Any]:
                 logger.warning("Failed to sync fault log %s: %s", row["id"], e)
                 counts["errors"] += 1
 
+    # Fetch all workspace documents to backfill missing source_file & prune orphans
+    all_ws_docs = sb.table("documents").select("id, file_name").eq("workspace_id", workspace_id).execute()
+    ws_doc_map = {d["id"]: d["file_name"] for d in (all_ws_docs.data or []) if d.get("id") and d.get("file_name")}
+
+    # Prune orphaned Neo4j document-linked nodes (Procedure/RegulatoryRule/FaultEvent)
+    # whose document_id no longer exists in Supabase `documents`
+    if ws_doc_map:
+        try:
+            await neo4j_client.run_query(
+                """
+                MATCH (n {workspace_id: $workspace_id})
+                WHERE n.document_id IS NOT NULL AND NOT n.document_id IN $valid_doc_ids
+                DETACH DELETE n
+                """,
+                {"workspace_id": workspace_id, "valid_doc_ids": list(ws_doc_map.keys())},
+            )
+            # Backfill source_file on any existing Procedure/RegulatoryRule nodes missing it
+            for did, fname in ws_doc_map.items():
+                await neo4j_client.run_query(
+                    """
+                    MATCH (n {workspace_id: $workspace_id, document_id: $doc_id})
+                    WHERE n.source_file IS NULL OR n.source_file = ''
+                    SET n.source_file = $source_file
+                    """,
+                    {"workspace_id": workspace_id, "doc_id": did, "source_file": fname},
+                )
+        except Exception as e:
+            logger.warning("Neo4j orphan prune/backfill warning: %s", e)
+
     # Phase 3: LLM-assisted extraction → :Procedure / :RegulatoryRule
     # BUG FIX: Only process chunks from documents not yet graph-synced
     # to avoid duplicate nodes and wasted LLM calls
     unsynced_docs = (
         sb.table("documents")
-        .select("id")
+        .select("id, file_name")
         .eq("workspace_id", workspace_id)
         .eq("graph_completed", False)
-        .in_("document_type", ["OEM", "SOP", "FACTORIES_ACT"])
+        .in_("document_type", ["OEM", "SOP"])
         .execute()
     )
     unsynced_doc_ids = [d["id"] for d in (unsynced_docs.data or [])]
@@ -530,6 +823,8 @@ async def sync_to_graph(workspace_id: str) -> dict[str, Any]:
         )
 
         for chunk_row in (chunks.data or []):
+            if not chunk_row.get("source_file") and chunk_row.get("document_id") in ws_doc_map:
+                chunk_row["source_file"] = ws_doc_map[chunk_row["document_id"]]
             try:
                 extraction = await _extract_graph_entities(chunk_row, workspace_id)
                 if extraction:
@@ -602,6 +897,10 @@ async def _write_extraction_to_graph(
     entity_type = extraction.get("type", "").lower()
     summary = extraction.get("summary", "")
     asset_tags = extraction.get("asset_tags", [])
+    source_file = _sanitize_source_file(
+        chunk_row.get("source_file") or "",
+        chunk_row.get("document_id") or "unknown",
+    )
 
     for asset_tag in asset_tags:
         node_id = str(uuid.uuid4())
@@ -614,7 +913,8 @@ async def _write_extraction_to_graph(
                 SET p.workspace_id = $workspace_id,
                     p.summary = $summary,
                     p.document_id = $document_id,
-                    p.page_number = $page_number
+                    p.page_number = $page_number,
+                    p.source_file = $source_file
                 MERGE (a)-[:DOCUMENTED_IN]->(p)
                 """,
                 {
@@ -624,6 +924,7 @@ async def _write_extraction_to_graph(
                     "summary": summary,
                     "document_id": chunk_row["document_id"],
                     "page_number": chunk_row["page_number"],
+                    "source_file": source_file,
                 },
             )
             counts["procedures"] += 1
@@ -638,7 +939,8 @@ async def _write_extraction_to_graph(
                     r.clause_ref = $clause_ref,
                     r.summary = $summary,
                     r.document_id = $document_id,
-                    r.page_number = $page_number
+                    r.page_number = $page_number,
+                    r.source_file = $source_file
                 MERGE (a)-[:GOVERNED_BY]->(r)
                 """,
                 {
@@ -649,6 +951,7 @@ async def _write_extraction_to_graph(
                     "summary": summary,
                     "document_id": chunk_row["document_id"],
                     "page_number": chunk_row["page_number"],
+                    "source_file": source_file,
                 },
             )
             counts["rules"] += 1

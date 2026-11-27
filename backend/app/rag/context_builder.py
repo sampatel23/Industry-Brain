@@ -44,7 +44,11 @@ def build_context(
     if graph_context.procedures:
         lines = ["## Maintenance Procedures"]
         for proc in graph_context.procedures:
-            source = f" [Source: document {proc.document_id}, Page {proc.page_number}]" if proc.document_id else ""
+            if proc.source_file:
+                page = proc.page_number if proc.page_number is not None else 1
+                source = f" [Source: {proc.source_file}, Page {page}]"
+            else:
+                source = ""
             lines.append(f"- {proc.summary or 'Procedure reference'}{source}")
         # Add pointed chunk text
         for chunk in graph_pointed_chunks:
@@ -59,7 +63,11 @@ def build_context(
         lines = ["## Regulatory Requirements"]
         for rule in graph_context.rules:
             clause = f" ({rule.clause_ref})" if rule.clause_ref else ""
-            source = f" [Source: document {rule.document_id}, Page {rule.page_number}]" if rule.document_id else ""
+            if rule.source_file:
+                page = rule.page_number if rule.page_number is not None else 1
+                source = f" [Source: {rule.source_file}, Page {page}]"
+            else:
+                source = ""
             lines.append(f"- {rule.summary or 'Regulatory requirement'}{clause}{source}")
         # Add pointed chunk text
         for chunk in graph_pointed_chunks:

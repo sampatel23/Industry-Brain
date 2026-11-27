@@ -1,5 +1,5 @@
 import { NavLink, useNavigate } from 'react-router-dom';
-import { MessageSquare, FileText, ScanLine, Settings, ChevronLeft, ChevronRight, Brain, ChevronDown, Plus, Check, BarChart3, Network } from 'lucide-react';
+import { MessageSquare, FileText, ScanLine, Settings, ChevronLeft, ChevronRight, Brain, ChevronDown, Plus, Check, BarChart3 } from 'lucide-react';
 import { useState, useEffect, useRef } from 'react';
 import useAppStore from '../store/useAppStore';
 
@@ -8,7 +8,6 @@ const NAV_ITEMS = [
   { to: '/documents', icon: FileText, label: 'Documents' },
   { to: '/detect', icon: ScanLine, label: 'Detect' },
   { to: '/analytics', icon: BarChart3, label: 'Analytics' },
-  { to: '/graph', icon: Network, label: 'Graph' },
   { to: '/settings', icon: Settings, label: 'Settings' },
 ];
 

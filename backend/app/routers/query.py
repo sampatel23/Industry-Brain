@@ -112,7 +112,7 @@ async def _save_to_chat_history(
 
         # Save citations linked to the assistant message
         for citation in response.citations:
-            # Look up document_id from source_file if not directly available
+            # Look up document_id from workspace or shared global FACTORIES_ACT
             doc_result = (
                 sb.table("documents")
                 .select("id")
@@ -121,6 +121,15 @@ async def _save_to_chat_history(
                 .limit(1)
                 .execute()
             )
+            if not doc_result.data:
+                doc_result = (
+                    sb.table("documents")
+                    .select("id")
+                    .eq("document_type", "FACTORIES_ACT")
+                    .eq("file_name", citation.source_file)
+                    .limit(1)
+                    .execute()
+                )
             doc_id = doc_result.data[0]["id"] if doc_result.data else None
             if doc_id:
                 sb.table("citations").insert({

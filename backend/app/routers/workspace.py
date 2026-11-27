@@ -81,16 +81,52 @@ async def list_assets(workspace_id: str):
 
 @router.get("/{workspace_id}/documents")
 async def list_documents(workspace_id: str):
-    """List all ingested documents for a workspace."""
+    """List workspace documents plus shared global regulatory documents (e.g., Factories Act)."""
     sb = get_supabase()
-    result = (
+    ws_docs = (
         sb.table("documents")
-        .select("id, file_name, document_type, processing_status, embedding_completed, graph_completed, page_count, created_at")
+        .select("*")
         .eq("workspace_id", workspace_id)
         .order("created_at", desc=True)
         .execute()
-    )
-    return {"documents": result.data, "count": len(result.data)}
+    ).data or []
+
+    global_docs = (
+        sb.table("documents")
+        .select("*")
+        .eq("document_type", "FACTORIES_ACT")
+        .eq("processing_status", "completed")
+        .order("created_at", desc=True)
+        .execute()
+    ).data or []
+
+    seen_ids = set()
+    merged = []
+    for d in ws_docs + global_docs:
+        if d["id"] in seen_ids:
+            continue
+        seen_ids.add(d["id"])
+        meta = d.get("metadata") or {}
+        if isinstance(meta, str):
+            import json
+            try:
+                meta = json.loads(meta)
+            except Exception:
+                meta = {}
+        is_global = bool(d.get("is_global") or meta.get("is_global") or d.get("document_type") == "FACTORIES_ACT")
+        merged.append({
+            "id": d["id"],
+            "file_name": d.get("file_name"),
+            "document_type": d.get("document_type"),
+            "processing_status": d.get("processing_status"),
+            "embedding_completed": d.get("embedding_completed"),
+            "graph_completed": d.get("graph_completed"),
+            "page_count": d.get("page_count"),
+            "created_at": d.get("created_at"),
+            "is_global": is_global,
+        })
+
+    return {"documents": merged, "count": len(merged)}
 
 
 @router.get("/{workspace_id}/chat-sessions")

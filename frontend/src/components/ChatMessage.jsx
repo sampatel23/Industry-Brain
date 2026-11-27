@@ -8,6 +8,7 @@
 import { useState } from 'react';
 import { User, Bot, AlertTriangle, ZoomIn, ZoomOut, Maximize2, Image as ImageIcon } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import ConfidenceBadge from './ConfidenceBadge';
 import CitationChip from './CitationChip';
 import useAppStore from '../store/useAppStore';
@@ -184,7 +185,18 @@ export default function ChatMessage({ message }) {
       <div className="flex-1 max-w-[85%] space-y-3">
         {/* Answer text */}
         <div className="px-4 py-3 rounded-2xl rounded-bl-sm bg-bg-card border border-border text-sm leading-relaxed text-text-primary prose-dark">
-          <ReactMarkdown>{message.content}</ReactMarkdown>
+          <ReactMarkdown
+            remarkPlugins={[remarkGfm]}
+            components={{
+              table: ({ children }) => (
+                <div className="overflow-x-auto my-3">
+                  <table>{children}</table>
+                </div>
+              ),
+            }}
+          >
+            {message.content}
+          </ReactMarkdown>
         </div>
 
         {/* Inline P&ID image preview */}
